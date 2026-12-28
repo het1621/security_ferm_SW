@@ -59,6 +59,17 @@ jobs:
           DB_NAME: security_firm_test
           DB_PORT: 3306
 
+      - name: Seed test database
+        run: npm run seed:dev
+        env:
+          NODE_ENV: test
+          SEED_DESTRUCTIVE: 'true'
+          DB_HOST: 127.0.0.1
+          DB_USER: root
+          DB_PASSWORD: ci_root_password_123
+          DB_NAME: security_firm_test
+          DB_PORT: 3306
+
       - name: Run integration tests
         run: npm test
         env:
@@ -69,6 +80,8 @@ jobs:
           DB_NAME: security_firm_test
           DB_PORT: 3306
           JWT_SECRET: ci-test-secret-at-least-32-characters-long-key-1234
+          DATA_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          BACKUP_ENCRYPTION_KEY: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 
   docker:
     runs-on: ubuntu-latest

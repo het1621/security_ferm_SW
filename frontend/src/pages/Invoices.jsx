@@ -179,16 +179,25 @@ export default function Invoices() {
     }
   };
 
-  const handleDownloadPDF = (inv) => {
+  const handleDownloadPDF = async (inv) => {
     try {
-      const token = localStorage.getItem('token');
       const baseUrl = getApiBaseUrl();
-      const url = `${baseUrl}/invoices/${inv.id}/pdf?token=${token}`;
-      // window.open triggers Electron's setWindowOpenHandler -> downloadURL
-      window.open(url, '_blank');
+      const res = await fetch(`${baseUrl}/invoices/${inv.id}/pdf`, {
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Download failed');
+      const blob = await res.blob();
+      const objUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `${inv.invoice_number || 'invoice-' + inv.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(objUrl);
+      a.remove();
     } catch (err) {
       console.error(err);
-      alert('Failed to trigger PDF download');
+      alert('Failed to download PDF');
     }
   };
 

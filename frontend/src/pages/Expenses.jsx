@@ -326,9 +326,7 @@ export default function Expenses() {
                             type="button"
                             onClick={async () => {
                               try {
-                                const token = localStorage.getItem('token');
                                 const dlRes = await fetch(`${getServerBaseUrl()}/api/expenses/${expense.id}/receipt`, {
-                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
                                   credentials: 'include',
                                 });
                                 if (!dlRes.ok) throw new Error('Download failed');

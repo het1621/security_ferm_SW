@@ -12,6 +12,7 @@ const {
   getAttendanceDaysWorked,
   parsePayrollMonth,
 } = require('./payrollCalculator');
+const { projectEmployeePii } = require('../../utils/fieldEncryption');
 const logger = require('../../utils/logger');
 
 class SalarySlipService {
@@ -106,8 +107,9 @@ class SalarySlipService {
 
   /**
    * Find a salary slip by ID with components.
+   * Employee PII is masked by default so encrypted ciphertext never leaks.
    */
-  async findById(id) {
+  async findById(id, { revealPii = false } = {}) {
     const result = await query(
       `SELECT ss.*, e.full_name as employee_name, e.employee_id as emp_code,
               e.designation, e.bank_account_number, e.bank_ifsc_code, e.bank_name,
@@ -123,7 +125,7 @@ class SalarySlipService {
     );
     if (result.rows.length === 0) return null;
 
-    const slip = result.rows[0];
+    const slip = projectEmployeePii(result.rows[0], { reveal: revealPii });
 
     // Fetch components
     const comps = await query(
@@ -204,17 +206,19 @@ class SalarySlipService {
   }
 
   /**
-   * Approve a salary slip (pending → approved).
+   * Approve a salary slip (pending → approved) atomically.
    */
   async approve(id, userId) {
-    const slip = await this.findById(id);
-    if (!slip) throw new Error('Salary slip not found');
-    if (slip.status !== 'pending') throw new Error('Only pending slips can be approved');
-
-    await query(
-      `UPDATE salary_slips SET status = 'approved', approved_by = ?, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    const result = await query(
+      `UPDATE salary_slips SET status = 'approved', approved_by = ?, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'pending'`,
       [userId, id]
     );
+    if (result.rowCount === 0) {
+      const slip = await this.findById(id);
+      if (!slip) throw new Error('Salary slip not found');
+      throw new Error('Only pending slips can be approved');
+    }
     return this.findById(id);
   }
 
@@ -231,48 +235,53 @@ class SalarySlipService {
   }
 
   /**
-   * Mark as paid (approved → paid).
+   * Mark as paid (approved → paid) atomically.
    */
   async markPaid(id, paymentDetails = {}) {
-    const slip = await this.findById(id);
-    if (!slip) throw new Error('Salary slip not found');
-    if (slip.status !== 'approved') throw new Error('Only approved slips can be marked as paid');
-
-    await query(
-      `UPDATE salary_slips SET status = 'paid', paid_at = CURRENT_TIMESTAMP, 
+    const result = await query(
+      `UPDATE salary_slips SET status = 'paid', paid_at = CURRENT_TIMESTAMP,
        payment_method = ?, transaction_reference = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'approved'`,
       [paymentDetails.payment_method || 'bank_transfer', paymentDetails.transaction_reference || null, id]
     );
+    if (result.rowCount === 0) {
+      const slip = await this.findById(id);
+      if (!slip) throw new Error('Salary slip not found');
+      throw new Error('Only approved slips can be marked as paid');
+    }
     return this.findById(id);
   }
 
   /**
-   * Cancel a slip (any status except paid → cancelled).
+   * Cancel a slip (any status except paid → cancelled) atomically.
    */
   async cancel(id) {
-    const slip = await this.findById(id);
-    if (!slip) throw new Error('Salary slip not found');
-    if (slip.status === 'paid') throw new Error('Cannot cancel a paid salary slip');
-
-    await query(
-      `UPDATE salary_slips SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    const result = await query(
+      `UPDATE salary_slips SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status <> 'paid'`,
       [id]
     );
+    if (result.rowCount === 0) {
+      const slip = await this.findById(id);
+      if (!slip) throw new Error('Salary slip not found');
+      throw new Error('Cannot cancel a paid salary slip');
+    }
     return this.findById(id);
   }
 
   // Private Helpers
 
   async _transition(id, fromStatus, toStatus) {
-    const slip = await this.findById(id);
-    if (!slip) throw new Error('Salary slip not found');
-    if (slip.status !== fromStatus) throw new Error(`Slip must be "${fromStatus}" to transition to "${toStatus}"`);
-
-    await query(
-      `UPDATE salary_slips SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [toStatus, id]
+    const result = await query(
+      `UPDATE salary_slips SET status = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = ?`,
+      [toStatus, id, fromStatus]
     );
+    if (result.rowCount === 0) {
+      const slip = await this.findById(id);
+      if (!slip) throw new Error('Salary slip not found');
+      throw new Error(`Slip must be "${fromStatus}" to transition to "${toStatus}"`);
+    }
     return this.findById(id);
   }
 }

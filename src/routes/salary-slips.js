@@ -22,6 +22,7 @@ const { logError, ERROR_SEVERITY, ERROR_CATEGORY } = require('../utils/errorLogg
 const router = express.Router();
 const Joi = require('joi');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
+const { logAudit } = require('../middleware/audit');
 const salarySlipService = require('../services/payroll/salarySlipService');
 
 router.use(authMiddleware);
@@ -113,8 +114,13 @@ router.get('/', async (req, res) => {
 
 router.get('/:id', async (req, res) => {
   try {
-    const result = await salarySlipService.findById(parseInt(req.params.id));
+    const slipId = parseInt(req.params.id, 10);
+    const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
+    const result = await salarySlipService.findById(slipId, { revealPii: canReveal });
     if (!result) return res.status(404).json({ success: false, message: 'Salary slip not found' });
+    if (canReveal) {
+      await logAudit(req, 'salary_slips', slipId, 'view', `Revealed employee PII on salary slip #${slipId}`);
+    }
     res.json({ success: true, data: result });
   } catch (err) {
     logError({

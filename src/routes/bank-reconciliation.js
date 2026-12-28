@@ -1,7 +1,7 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const { query, pool } = require('../database/connection');
+const { query, getActivePool } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { logError } = require('../utils/errorLogger');
 
@@ -118,7 +118,7 @@ router.post('/reconcile', async (req, res) => {
     let reconciled = 0;
     
     // C2: Transaction wrapping for batch reconciliation
-    const conn = await pool.getConnection();
+    const conn = await getActivePool().getConnection();
     try {
       await conn.query('START TRANSACTION');
 

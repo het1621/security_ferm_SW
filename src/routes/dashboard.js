@@ -66,7 +66,7 @@ router.get('/', async (req, res) => {
       // 5. Pending payroll
       query(
         `SELECT COUNT(*) as pending_count, COALESCE(SUM(net_salary), 0) as pending_amount
-         FROM payroll WHERE payment_status = 'pending'`
+         FROM payroll WHERE payment_status IN ('pending', 'approved')`
       ),
 
       // 6. Last 6 months revenue trend

@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { query } = require('../database/connection');
 const { authMiddleware, requireRole } = require('../middleware/auth');
+const { issueCsrfCookie } = require('../middleware/csrf');
 const { requirePlanLimit } = require('../middleware/entitlements');
 const crypto = require('crypto');
 const { sendEmail } = require('../utils/email');
@@ -134,8 +135,29 @@ function getCookieOptions(maxAge) {
     httpOnly: true,
     secure: isProduction,
     sameSite: 'strict',
+    path: '/',
     maxAge,
   };
+}
+
+function clearAuthCookies(res) {
+  const httpOnlyOpts = { httpOnly: true, secure: isProduction, sameSite: 'strict', path: '/' };
+  res.clearCookie('token', httpOnlyOpts);
+  res.clearCookie('refreshToken', httpOnlyOpts);
+  res.clearCookie('tenantSlug', httpOnlyOpts);
+  res.clearCookie('csrfToken', { httpOnly: false, secure: isProduction, sameSite: 'strict', path: '/' });
+}
+
+function buildPasswordResetUrl(tenantCtx, resetToken) {
+  const baseDomain = (process.env.BASE_DOMAIN || '').trim().replace(/\/+$/, '');
+  if (tenantCtx && baseDomain) {
+    return `https://${tenantCtx.companySlug}.${baseDomain}/#/reset-password/${resetToken}`;
+  }
+  const frontendBase = (process.env.FRONTEND_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
+  if (tenantCtx) {
+    return `${frontendBase}/#/reset-password/${resetToken}?company=${encodeURIComponent(tenantCtx.companySlug)}`;
+  }
+  return `${frontendBase}/#/reset-password/${resetToken}`;
 }
 
 function isValidSetupNonce(req) {
@@ -291,6 +313,7 @@ router.post('/login', loginLimiter, async (req, res) => {
       if (tenantCtx) {
         res.cookie('tenantSlug', tenantCtx.companySlug, getCookieOptions(7 * 24 * 60 * 60 * 1000));
       }
+      issueCsrfCookie(res);
 
       logger.info(`Successful login: ${email} from IP ${req.ip}`);
 
@@ -298,7 +321,6 @@ router.post('/login', loginLimiter, async (req, res) => {
         success: true,
         message: 'Login successful',
         data: {
-          token,
           user: {
             id: user.id,
             email: user.email,
@@ -362,9 +384,7 @@ router.post('/logout', async (req, res) => {
       logger.error('Error deleting refresh token on logout:', err);
     }
   }
-  res.clearCookie('token', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
-  res.clearCookie('refreshToken', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
-  res.clearCookie('tenantSlug', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
+  clearAuthCookies(res);
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
@@ -457,8 +477,9 @@ router.post('/refresh', async (req, res) => {
       if (tenantCtx) {
         res.cookie('tenantSlug', tenantCtx.companySlug, getCookieOptions(7 * 24 * 60 * 60 * 1000));
       }
+      issueCsrfCookie(res);
 
-      return res.json({ success: true, token });
+      return res.json({ success: true, message: 'Token refreshed' });
     });
   } catch (err) {
     logError(err, req, { feature: 'auth' });
@@ -471,6 +492,12 @@ router.post('/refresh', async (req, res) => {
   }
 });
 
+// GET /api/auth/csrf-token
+router.get('/csrf-token', (req, res) => {
+  const csrfToken = req.cookies?.csrfToken || issueCsrfCookie(res);
+  res.json({ success: true, data: { csrfToken } });
+});
+
 // GET /api/auth/me
 router.get('/me', authMiddleware, async (req, res) => {
   try {
@@ -480,6 +507,9 @@ router.get('/me', authMiddleware, async (req, res) => {
     );
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    if (req.cookies?.token && !req.cookies?.csrfToken) {
+      issueCsrfCookie(res);
     }
     res.json({ success: true, data: result.rows[0] });
   } catch (error) {
@@ -529,8 +559,8 @@ router.post('/change-password', authMiddleware, async (req, res) => {
     if (!current_password || !new_password) {
       return res.status(400).json({ success: false, message: 'Both passwords are required' });
     }
-    if (new_password.length < 6) {
-      return res.status(400).json({ success: false, message: 'New password must be at least 6 characters' });
+    if (new_password.length < 8) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 8 characters' });
     }
 
     const result = await query('SELECT password_hash FROM users WHERE id = ?', [req.user.userId]);
@@ -601,30 +631,52 @@ router.post('/users', authMiddleware, requireRole('admin'), requirePlanLimit('us
 });
 // POST /api/auth/forgot-password
 router.post('/forgot-password', async (req, res) => {
+  const genericSuccess = {
+    success: true,
+    message: 'If an account exists, a password reset email has been sent.',
+  };
   try {
-    const { email } = req.body;
-    if (!email) {
+    const { email, company_slug } = req.body || {};
+    if (typeof email !== 'string' || !email.trim()) {
       return res.status(400).json({ success: false, message: 'Email is required' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const result = await query('SELECT * FROM users WHERE email = ? AND is_active = 1', [cleanEmail]);
-    if (result.rows.length === 0) {
-      // Don't reveal that the user doesn't exist for security reasons
-      return res.json({ success: true, message: 'If an account exists, a password reset email has been sent.' });
+    const resolved = await resolveAuthTenant(req, {
+      email: cleanEmail,
+      slug: typeof company_slug === 'string' && company_slug.trim() ? company_slug : null,
+    });
+    if (resolved.error) {
+      // Do not reveal whether an email address is registered in any workspace.
+      if (resolved.error.errorCode === ERROR_CODES.INVALID_CREDENTIALS) {
+        return res.json(genericSuccess);
+      }
+      return res.status(resolved.error.status).json({
+        success: false,
+        errorCode: resolved.error.errorCode,
+        message: resolved.error.message,
+      });
     }
+    const tenantCtx = resolved.tenant;
+    if (tenantCtx) req.tenant = tenantCtx;
 
-    const user = result.rows[0];
-    const resetToken = crypto.randomBytes(32).toString('hex');
-    const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 19)
-      .replace('T', ' ');
+    return await runMaybeWithTenant(tenantCtx, async () => {
+      const result = await query('SELECT * FROM users WHERE email = ? AND is_active = 1', [cleanEmail]);
+      if (result.rows.length === 0) {
+        return res.json(genericSuccess);
+      }
 
-    const resetUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/#/reset-password/${resetToken}`;
-    
-    const emailHtml = `
+      const user = result.rows[0];
+      const resetToken = crypto.randomBytes(32).toString('hex');
+      const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 19)
+        .replace('T', ' ');
+
+      const resetUrl = buildPasswordResetUrl(tenantCtx, resetToken);
+
+      const emailHtml = `
       <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #333;">
         <h2 style="color: #0f766e;">Password Reset Request</h2>
         <p>Hello ${user.full_name},</p>
@@ -635,29 +687,29 @@ router.post('/forgot-password', async (req, res) => {
       </div>
     `;
 
-    // Send email FIRST — only persist token in DB if email succeeds
-    await sendEmail({
-      to: user.email,
-      subject: 'Password Reset Request',
-      html: emailHtml,
-      text: `You requested a password reset. Please go to: ${resetUrl}`
+      // Send email FIRST — only persist token in DB if email succeeds
+      await sendEmail({
+        to: user.email,
+        subject: 'Password Reset Request',
+        html: emailHtml,
+        text: `You requested a password reset. Please go to: ${resetUrl}`
+      });
+
+      await query(
+        'UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?',
+        [hashedToken, expiresAt, user.id]
+      );
+
+      return res.json(genericSuccess);
     });
-
-    // Persist token in DB
-    await query(
-      'UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?',
-      [hashedToken, expiresAt, user.id]
-    );
-
-    res.json({ success: true, message: 'If an account exists, a password reset email has been sent.' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'auth' });
     logger.error('Forgot password error:', error);
 
     if (error.message?.includes('SMTP is not fully configured')) {
-      return res.status(503).json({ 
-        success: false, 
-        message: 'Email service is not configured. Contact your administrator to set up SMTP in Settings.' 
+      return res.status(503).json({
+        success: false,
+        message: 'Email service is not configured. Contact your administrator to set up SMTP in Settings.'
       });
     }
 
@@ -673,17 +725,33 @@ router.get('/validate-reset-token/:token', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Token is required' });
     }
 
-    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-    const result = await query(
-      'SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP',
-      [hashedToken]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(400).json({ success: false, message: 'Reset link is invalid or has expired' });
+    const rawSlug = req.query.company_slug || req.query.company || null;
+    const resolved = await resolveAuthTenant(req, {
+      slug: typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug : null,
+    });
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
+        success: false,
+        errorCode: resolved.error.errorCode,
+        message: resolved.error.message,
+      });
     }
+    const tenantCtx = resolved.tenant;
+    if (tenantCtx) req.tenant = tenantCtx;
 
-    res.json({ success: true, message: 'Token is valid' });
+    return await runMaybeWithTenant(tenantCtx, async () => {
+      const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+      const result = await query(
+        'SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP',
+        [hashedToken]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(400).json({ success: false, message: 'Reset link is invalid or has expired' });
+      }
+
+      return res.json({ success: true, message: 'Token is valid' });
+    });
   } catch (error) {
     logger.error('Validate reset token error:', error);
     res.status(500).json({ success: false, message: 'Failed to validate reset token' });
@@ -693,48 +761,65 @@ router.get('/validate-reset-token/:token', async (req, res) => {
 // POST /api/auth/reset-password
 router.post('/reset-password', async (req, res) => {
   try {
-    const { token, new_password } = req.body;
+    const { token, new_password, company_slug } = req.body || {};
     if (!token || !new_password) {
       return res.status(400).json({ success: false, message: 'Token and new password are required' });
     }
-    if (new_password.length < 8) {
+    if (typeof new_password !== 'string' || new_password.length < 8) {
       return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
     }
 
-    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-    
-    const userResult = await query(
-      'SELECT id, password_hash FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP',
-      [hashedToken]
-    );
-
-    if (userResult.rows.length === 0) {
-      return res.status(400).json({ success: false, message: 'Token is invalid or has expired' });
-    }
-
-    const user = userResult.rows[0];
-    const isSamePassword = await bcrypt.compare(new_password, user.password_hash);
-    if (isSamePassword) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'New password must be different from your current password.' 
+    const rawSlug = company_slug || req.query.company_slug || req.query.company || null;
+    const resolved = await resolveAuthTenant(req, {
+      slug: typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug : null,
+    });
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
+        success: false,
+        errorCode: resolved.error.errorCode,
+        message: resolved.error.message,
       });
     }
+    const tenantCtx = resolved.tenant;
+    if (tenantCtx) req.tenant = tenantCtx;
 
-    const newHash = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-    
-    // Update password, clear reset token, and bump token_version to invalidate active JWTs
-    await query(
-      'UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-      [newHash, user.id]
-    );
+    return await runMaybeWithTenant(tenantCtx, async () => {
+      const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
 
-    // Invalidate all existing sessions/refresh tokens for this user
-    await query('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+      const outcome = await dbConnection.withTransaction(async (tx) => {
+        const userResult = await tx.query(
+          'SELECT id, password_hash FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP FOR UPDATE',
+          [hashedToken]
+        );
 
-    logger.info(`✅ Password successfully reset for user ID: ${user.id}`);
+        if (userResult.rows.length === 0) {
+          return { status: 400, message: 'Token is invalid or has expired' };
+        }
 
-    res.json({ success: true, message: 'Password has been reset successfully. You can now login.' });
+        const user = userResult.rows[0];
+        const isSamePassword = await bcrypt.compare(new_password, user.password_hash);
+        if (isSamePassword) {
+          return { status: 400, message: 'New password must be different from your current password.' };
+        }
+
+        const newHash = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
+
+        await tx.query(
+          'UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [newHash, user.id]
+        );
+        await tx.query('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+
+        return { status: 200, userId: user.id };
+      });
+
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({ success: false, message: outcome.message });
+      }
+
+      logger.info(`Password successfully reset for user ID: ${outcome.userId}`);
+      return res.json({ success: true, message: 'Password has been reset successfully. You can now login.' });
+    });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'auth' });
     logger.error('Reset password error:', error);

@@ -17,7 +17,7 @@
     "lint": "npm --prefix frontend run lint",
     "format": "prettier --write \"src/**/*.js\" \"tests/**/*.js\" \"frontend/src/**/*.{js,jsx,css}\"",
     "format:check": "prettier --check \"src/**/*.js\" \"tests/**/*.js\" \"frontend/src/**/*.{js,jsx,css}\"",
-    "test:unit": "node -e \"process.env.SKIP_DB_SETUP='true'; require('child_process').execFileSync(process.execPath, ['node_modules/jest/bin/jest.js', '--forceExit', '--runInBand', 'tests/security/phase1.test.js', 'tests/database/phase2.test.js', 'tests/services/phase3_financial.test.js', 'tests/services/payroll/taxCalculator.test.js', 'tests/services/payroll/salarySlip.test.js', 'tests/tenancy/phase4_isolation.test.js', 'tests/saas/phase5_saas.test.js', 'tests/security/phase6_dpdp.test.js'], {stdio:'inherit'})\"",
+    "test:unit": "node -e \"process.env.SKIP_DB_SETUP='true'; require('child_process').execFileSync(process.execPath, ['node_modules/jest/bin/jest.js', '--forceExit', '--runInBand', 'tests/security/phase1.test.js', 'tests/database/phase2.test.js', 'tests/services/phase3_financial.test.js', 'tests/services/payroll/taxCalculator.test.js', 'tests/services/payroll/salarySlip.test.js', 'tests/tenancy/phase4_isolation.test.js', 'tests/saas/phase5_saas.test.js', 'tests/security/phase6_dpdp.test.js', 'tests/security/reaudit_fixes.test.js'], {stdio:'inherit'})\"",
     "test:coverage": "jest --coverage --forceExit --detectOpenHandles --runInBand",
     "test:watch": "jest --watch"
   },

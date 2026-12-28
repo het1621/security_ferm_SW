@@ -95,7 +95,7 @@ function runStartupSecurityCheck() {
     errors.push('ALLOWED_ORIGINS (or FRONTEND_URL) must be set explicitly in production');
   }
 
-  // Multi-tenant SaaS guardrails
+  // Multi-tenant SaaS guardrails — validate effective master, tenant, and provisioner accounts.
   if (process.env.MULTI_TENANT === 'true') {
     if (isProduction && !process.env.BASE_DOMAIN) {
       errors.push('BASE_DOMAIN must be set in production when MULTI_TENANT=true');
@@ -103,12 +103,57 @@ function runStartupSecurityCheck() {
     if (isProduction && !process.env.MASTER_DB_NAME) {
       errors.push('MASTER_DB_NAME must be set in production when MULTI_TENANT=true');
     }
-    if (
-      process.env.MASTER_DB_USER &&
-      process.env.TENANT_DB_USER &&
-      process.env.MASTER_DB_USER === process.env.TENANT_DB_USER
-    ) {
-      warnings.push('MASTER_DB_USER and TENANT_DB_USER are identical — separate privileges for least-privilege isolation');
+
+    const effMasterUser = process.env.MASTER_DB_USER || process.env.DB_USER || '';
+    const effMasterPass =
+      process.env.MASTER_DB_PASSWORD !== undefined
+        ? process.env.MASTER_DB_PASSWORD
+        : (process.env.DB_PASSWORD || '');
+    const effTenantUser = process.env.TENANT_DB_USER || process.env.DB_USER || '';
+    const effTenantPass =
+      process.env.TENANT_DB_PASSWORD !== undefined
+        ? process.env.TENANT_DB_PASSWORD
+        : (process.env.DB_PASSWORD || '');
+    const effProvisionerUser = process.env.PROVISIONER_DB_USER || process.env.DB_USER || '';
+    const effProvisionerPass =
+      process.env.PROVISIONER_DB_PASSWORD !== undefined
+        ? process.env.PROVISIONER_DB_PASSWORD
+        : (process.env.DB_PASSWORD || '');
+
+    const validateEffectiveAccount = (label, user, pass) => {
+      if (!user) {
+        if (isProduction) errors.push(`${label} user is not set in production`);
+        return;
+      }
+      if (user.toLowerCase() === 'root') {
+        if (isProduction) {
+          errors.push(`${label} must not be "root" in production — use a dedicated least-privilege MySQL account`);
+        } else {
+          warnings.push(`${label} is "root" — switch to a dedicated least-privilege MySQL user`);
+        }
+      }
+      if (!pass) {
+        if (isProduction) {
+          errors.push(`${label} password is empty — required in production`);
+        } else {
+          warnings.push(`${label} password is empty — set a strong database password in .env`);
+        }
+      }
+    };
+
+    validateEffectiveAccount('Effective MASTER_DB', effMasterUser, effMasterPass);
+    validateEffectiveAccount('Effective TENANT_DB', effTenantUser, effTenantPass);
+    if (process.env.PROVISIONER_DB_USER) {
+      validateEffectiveAccount('PROVISIONER_DB', effProvisionerUser, effProvisionerPass);
+    } else if (isProduction) {
+      warnings.push('PROVISIONER_DB_USER is not set separately — configure a dedicated provisioning account isolated from TENANT_DB_USER');
+    }
+
+    if (effMasterUser && effTenantUser && effMasterUser === effTenantUser) {
+      warnings.push('Effective MASTER_DB_USER and TENANT_DB_USER are identical — separate privileges for least-privilege isolation');
+    }
+    if (process.env.PROVISIONER_DB_USER && effTenantUser && process.env.PROVISIONER_DB_USER === effTenantUser) {
+      warnings.push('PROVISIONER_DB_USER and TENANT_DB_USER are identical — keep runtime tenant credentials strictly DML-scoped');
     }
   }
 

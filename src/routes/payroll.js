@@ -7,6 +7,8 @@ const { validate, schemas } = require('../middleware/validators');
 const { generatePayslipPDF } = require('../utils/payslipGenerator');
 const { saveStatement } = require('../utils/statementSaver');
 const { logError } = require('../utils/errorLogger');
+const { logAudit } = require('../middleware/audit');
+const { projectEmployeePii } = require('../utils/fieldEncryption');
 const { calculatePayrollForEmployee, parsePayrollMonth } = require('../services/payroll/payrollCalculator');
 
 router.use(authMiddleware);
@@ -52,20 +54,14 @@ router.get('/', async (req, res) => {
     const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
     if (canReveal && result.rows.length > 0) {
       logger.warn(`AUDIT: User ${req.user.userId} (${req.user.role}) revealed Bank PII in Payroll list.`);
+      await logAudit(req, 'payroll', null, 'view', `Revealed employee PII in payroll list (${result.rows.length} rows)`);
     }
 
-    const maskedRows = result.rows.map(row => {
-      if (!canReveal) {
-        if (row.bank_account_number && row.bank_account_number.length >= 4) {
-          row.bank_account_number = 'XXXXX' + row.bank_account_number.slice(-4);
-        }
-      }
-      return row;
-    });
+    const projectedRows = result.rows.map((row) => projectEmployeePii(row, { reveal: canReveal }));
 
     res.json({
       success: true,
-      data: maskedRows,
+      data: projectedRows,
       pagination: { total: parseInt(countResult.rows[0].count), page: parseInt(page), limit: parseInt(limit) }
     });
   } catch (error) {
@@ -172,26 +168,91 @@ router.post('/calculate', validate(schemas.generatePayroll), async (req, res) =>
   }
 });
 
+// PUT /api/payroll/:id/approve
+router.put('/:id/approve', async (req, res) => {
+  try {
+    const payroll = await withTransaction(async (tx) => {
+      const existing = await tx.query(
+        'SELECT id, payment_status FROM payroll WHERE id = ? FOR UPDATE',
+        [req.params.id]
+      );
+      if (existing.rows.length === 0) {
+        throw Object.assign(new Error('Payroll record not found'), { statusCode: 404 });
+      }
+      const status = existing.rows[0].payment_status;
+      if (status !== 'pending') {
+        throw Object.assign(
+          new Error(`Only pending payroll records can be approved (current status: ${status})`),
+          { statusCode: 409 }
+        );
+      }
+      const upd = await tx.query(
+        `UPDATE payroll SET payment_status='approved', updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND payment_status='pending'`,
+        [req.params.id]
+      );
+      if (upd.rowCount === 0) {
+        throw Object.assign(new Error('Payroll record state changed concurrently'), { statusCode: 409 });
+      }
+      const updated = await tx.query(
+        `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
+         FROM payroll p JOIN employees e ON p.employee_id = e.id
+         WHERE p.id = ?`,
+        [req.params.id]
+      );
+      return updated.rows[0];
+    });
+
+    await logAudit(req, 'payroll', req.params.id, 'update', `Approved payroll #${req.params.id}`);
+    res.json({ success: true, data: payroll, message: 'Payroll approved' });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'payroll' });
+    res.status(500).json({ success: false, message: 'Failed to approve payroll' });
+  }
+});
+
 // PUT /api/payroll/:id/mark-paid
 router.put('/:id/mark-paid', async (req, res) => {
   try {
-    const { payment_date, payment_method, transaction_reference } = req.body;
-    const result = await query(
-      `UPDATE payroll SET payment_status='paid', payment_date=?, payment_method=?, 
-        transaction_reference=?, updated_at=CURRENT_TIMESTAMP
-       WHERE id=?`,
-      [payment_date || new Date().toISOString().split('T')[0], payment_method, transaction_reference, req.params.id]
-    );
-    if (result.rowCount === 0) {
-      return res.status(404).json({ success: false, message: 'Payroll record not found' });
-    }
-    const updated = await query(
-      `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
-       FROM payroll p JOIN employees e ON p.employee_id = e.id
-       WHERE p.id = ?`,
-      [req.params.id]
-    );
-    const payroll = updated.rows[0];
+    const { payment_date, payment_method, transaction_reference } = req.body || {};
+    const payroll = await withTransaction(async (tx) => {
+      const existing = await tx.query(
+        'SELECT id, payment_status FROM payroll WHERE id = ? FOR UPDATE',
+        [req.params.id]
+      );
+      if (existing.rows.length === 0) {
+        throw Object.assign(new Error('Payroll record not found'), { statusCode: 404 });
+      }
+      const status = existing.rows[0].payment_status;
+      if (status !== 'approved') {
+        throw Object.assign(
+          new Error(`Payroll must be approved before marking as paid (current status: ${status})`),
+          { statusCode: 409 }
+        );
+      }
+
+      const upd = await tx.query(
+        `UPDATE payroll SET payment_status='paid', payment_date=?, payment_method=?,
+          transaction_reference=?, updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND payment_status='approved'`,
+        [payment_date || new Date().toISOString().split('T')[0], payment_method || null, transaction_reference || null, req.params.id]
+      );
+      if (upd.rowCount === 0) {
+        throw Object.assign(new Error('Payroll record state changed concurrently'), { statusCode: 409 });
+      }
+      const updated = await tx.query(
+        `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
+         FROM payroll p JOIN employees e ON p.employee_id = e.id
+         WHERE p.id = ?`,
+        [req.params.id]
+      );
+      return updated.rows[0];
+    });
+
+    await logAudit(req, 'payroll', req.params.id, 'update', `Marked payroll #${req.params.id} as paid`);
     const monthStr = new Date(payroll.payroll_month).toLocaleString('default', { month: 'short', year: 'numeric' });
 
     // Auto-save payroll payment statement
@@ -212,6 +273,9 @@ router.put('/:id/mark-paid', async (req, res) => {
 
     res.json({ success: true, data: payroll, message: 'Payroll marked as paid' });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'payroll' });
     res.status(500).json({ success: false, message: 'Failed to update payroll status' });
   }
@@ -259,15 +323,21 @@ router.get('/:id/pdf', async (req, res) => {
     }
 
     const payroll = result.rows[0];
+    const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
+    if (canReveal) {
+      logger.warn(`AUDIT: User ${req.user.userId} (${req.user.role}) revealed PII on payslip PDF for payroll #${payroll.id}.`);
+      await logAudit(req, 'payroll', payroll.id, 'view', `Revealed employee PII on payslip PDF #${payroll.id}`);
+    }
+    const projected = projectEmployeePii(payroll, { reveal: canReveal });
     const employee = {
-      full_name: payroll.full_name,
-      employee_id: payroll.emp_id,
-      designation: payroll.designation,
-      aadhar_number: payroll.aadhar_number,
-      pan_number: payroll.pan_number,
-      bank_account_number: payroll.bank_account_number,
-      bank_ifsc_code: payroll.bank_ifsc_code,
-      bank_name: payroll.bank_name
+      full_name: projected.full_name,
+      employee_id: projected.emp_id,
+      designation: projected.designation,
+      aadhar_number: projected.aadhar_number,
+      pan_number: projected.pan_number,
+      bank_account_number: projected.bank_account_number,
+      bank_ifsc_code: projected.bank_ifsc_code,
+      bank_name: projected.bank_name
     };
     const client = payroll.client_name ? { name: payroll.client_name } : null;
 

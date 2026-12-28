@@ -1,7 +1,7 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const { pool, query } = require('../database/connection');
+const { getActivePool, query } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const Joi = require('joi');
 const { logError } = require('../utils/errorLogger');
@@ -376,7 +376,7 @@ router.post('/', requirePermission('create_vouchers', 'manage_vouchers'), async 
       return res.status(400).json({ success: false, message: 'At least one account must be provided' });
     }
 
-    conn = await pool.getConnection();
+    conn = await getActivePool().getConnection();
     await conn.query('START TRANSACTION');
 
     // Generate voucher number transactionally

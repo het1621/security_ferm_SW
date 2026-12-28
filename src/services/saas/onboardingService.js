@@ -179,7 +179,7 @@ async function registerCompany({
     await syncUserDirectoryEntry(cleanEmail, company.id, true);
 
     await masterQuery(
-      "UPDATE companies SET status = 'trial', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE companies SET status = 'pending_verification', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       [company.id]
     );
     invalidateTenantCache(company.id);
@@ -218,7 +218,7 @@ async function registerCompany({
         name: cleanName,
         slug,
         subdomain: slug,
-        status: 'trial',
+        status: 'pending_verification',
         plan_id: plan.id,
         region,
         trial_ends_at: trialEndsAt.toISOString(),
@@ -269,7 +269,7 @@ async function verifyCompanyEmail(rawToken) {
     await tx.query('UPDATE onboarding_tokens SET used_at = CURRENT_TIMESTAMP WHERE id = ?', [row.id]);
     await tx.query(
       `UPDATE companies
-       SET status = CASE WHEN status = 'provisioning' THEN 'trial' ELSE status END,
+       SET status = CASE WHEN status IN ('provisioning', 'pending_verification') THEN 'trial' ELSE status END,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
       [row.company_id]

@@ -11,10 +11,11 @@ Deploy **SecurManage SaaS** in India so Indian employee PII, Aadhaar/PAN, payrol
 
 ## 2. Database Privilege Separation
 
-Create **two separate MySQL accounts** (never use `root` at runtime):
+Create **three separate MySQL accounts** (never use `root` at runtime):
 
 1. `saas_master_app` — `SELECT, INSERT, UPDATE, DELETE` on `saas_master.*` only.
-2. `saas_tenant_app` — privileges scoped to tenant databases (`sf_t_%`). Provisioning (`CREATE DATABASE`, `CREATE TABLE`, migrations) runs via an isolated admin/provisioner account or controlled CI/CD job.
+2. `saas_tenant_app` — DML-only privileges scoped to tenant databases (`sf_t_%`).
+3. `saas_provisioner` — `CREATE, ALTER, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE, DROP` on `sf_t_%` (and `CREATE` for new tenant DBs), referenced solely via `PROVISIONER_DB_*` during onboarding/migrations/restore drills.
 
 ## 3. Required Environment Variables
 
@@ -23,7 +24,7 @@ Set in your secret manager (AWS Secrets Manager / SSM / Doppler) or `.env` (neve
 - `NODE_ENV=production`, `TRUST_PROXY=true`, `MULTI_TENANT=true`
 - `BASE_DOMAIN=app.yourdomain.in`, `ALLOWED_ORIGINS=https://app.yourdomain.in`
 - `JWT_SECRET` (minimum 48 random bytes)
-- `MASTER_DB_*` and `TENANT_DB_*` credentials
+- `MASTER_DB_*`, `TENANT_DB_*`, and `PROVISIONER_DB_*` credentials
 - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
 - `RAZORPAY_PLAN_STARTER`, `RAZORPAY_PLAN_GROWTH`, `RAZORPAY_PLAN_ENTERPRISE`
 - `SAAS_SUPPLIER_GSTIN` (your GSTIN for HSN/SAC `998314` SaaS tax invoices)

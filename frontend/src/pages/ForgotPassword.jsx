@@ -1,10 +1,14 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { ShieldCheck, Mail, ArrowLeft, Loader2, CheckCircle2 } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ShieldCheck, Mail, ArrowLeft, Loader2, CheckCircle2, Building2 } from 'lucide-react';
 import api from '../services/api';
 
 export default function ForgotPassword() {
+  const [searchParams] = useSearchParams();
+  const initialSlug = searchParams.get('company') || '';
   const [email, setEmail] = useState('');
+  const [companySlug, setCompanySlug] = useState(initialSlug);
+  const [showWorkspaceField, setShowWorkspaceField] = useState(Boolean(initialSlug));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
@@ -15,9 +19,16 @@ export default function ForgotPassword() {
     setLoading(true);
 
     try {
-      await api.post('/auth/forgot-password', { email: email.trim().toLowerCase() });
+      const payload = { email: email.trim().toLowerCase() };
+      if (companySlug.trim()) {
+        payload.company_slug = companySlug.trim().toLowerCase();
+      }
+      await api.post('/auth/forgot-password', payload);
       setSuccess(true);
     } catch (err) {
+      if (err.code === 'COMPANY_SLUG_REQUIRED' || err.errorCode === 'COMPANY_SLUG_REQUIRED') {
+        setShowWorkspaceField(true);
+      }
       setError(err.message || 'Failed to process request. Please try again.');
     } finally {
       setLoading(false);
@@ -90,6 +101,38 @@ export default function ForgotPassword() {
                   />
                 </div>
               </div>
+
+              {showWorkspaceField ? (
+                <div>
+                  <label htmlFor="companySlug" className="block text-sm font-medium text-slate-700">
+                    Company workspace slug
+                  </label>
+                  <div className="mt-1 relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                      <Building2 className="h-5 w-5 text-slate-400" />
+                    </div>
+                    <input
+                      id="companySlug"
+                      name="companySlug"
+                      type="text"
+                      value={companySlug}
+                      onChange={(e) => setCompanySlug(e.target.value)}
+                      className="appearance-none block w-full pl-10 px-3 py-2.5 border border-slate-300 rounded-lg shadow-sm placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent sm:text-sm transition-colors"
+                      placeholder="acme-security"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="text-right -mt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowWorkspaceField(true)}
+                    className="text-xs text-slate-500 hover:text-teal-600 underline-offset-2 hover:underline"
+                  >
+                    Specify workspace slug
+                  </button>
+                </div>
+              )}
 
               <div>
                 <button

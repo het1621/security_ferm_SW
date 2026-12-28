@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ShieldCheck, Lock, Loader2, CheckCircle2, Eye, EyeOff, AlertTriangle, ArrowLeft } from 'lucide-react';
 import api from '../services/api';
 
 export default function ResetPassword() {
   const { token } = useParams();
+  const [searchParams] = useSearchParams();
+  const companySlug = (searchParams.get('company') || '').trim().toLowerCase();
   const navigate = useNavigate();
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -24,7 +26,8 @@ export default function ResetPassword() {
     }
 
     let isMounted = true;
-    api.get(`/auth/validate-reset-token/${token}`)
+    const qs = companySlug ? `?company_slug=${encodeURIComponent(companySlug)}` : '';
+    api.get(`/auth/validate-reset-token/${token}${qs}`)
       .then((res) => {
         if (isMounted) {
           if (res?.success) {
@@ -43,7 +46,7 @@ export default function ResetPassword() {
     return () => {
       isMounted = false;
     };
-  }, [token]);
+  }, [token, companySlug]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -62,7 +65,11 @@ export default function ResetPassword() {
     setLoading(true);
 
     try {
-      await api.post('/auth/reset-password', { token, new_password: password });
+      const payload = { token, new_password: password };
+      if (companySlug) {
+        payload.company_slug = companySlug;
+      }
+      await api.post('/auth/reset-password', payload);
       setSuccess(true);
       setTimeout(() => {
         navigate('/login');

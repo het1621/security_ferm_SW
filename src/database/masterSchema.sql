@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS companies (
     slug VARCHAR(63) NOT NULL UNIQUE,
     subdomain VARCHAR(63) NOT NULL UNIQUE,
     db_name VARCHAR(64) NOT NULL UNIQUE,
-    status ENUM('provisioning', 'trial', 'active', 'past_due', 'suspended', 'deleted') NOT NULL DEFAULT 'provisioning',
+    status ENUM('provisioning', 'pending_verification', 'trial', 'active', 'past_due', 'suspended', 'deleted') NOT NULL DEFAULT 'provisioning',
     plan_id VARCHAR(64) NOT NULL DEFAULT 'trial',
     region VARCHAR(32) NOT NULL DEFAULT 'ap-south-1',
     contact_email VARCHAR(255),

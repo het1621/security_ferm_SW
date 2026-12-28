@@ -106,6 +106,21 @@ async function initMasterDB() {
     });
     try {
       await schemaConn.query(schemaSql);
+      // Migrate pre-existing companies.status ENUM to include 'pending_verification'.
+      const [colRows] = await schemaConn.query(
+        `SELECT COLUMN_TYPE AS colType
+         FROM information_schema.columns
+         WHERE table_schema = ? AND table_name = 'companies' AND column_name = 'status'`,
+        [cfg.database]
+      );
+      const colType = String(colRows[0]?.colType || '');
+      if (colType && !colType.includes("'pending_verification'")) {
+        await schemaConn.query(
+          `ALTER TABLE companies
+           MODIFY COLUMN status ENUM('provisioning', 'pending_verification', 'trial', 'active', 'past_due', 'suspended', 'deleted')
+           NOT NULL DEFAULT 'provisioning'`
+        );
+      }
     } finally {
       await schemaConn.end();
     }

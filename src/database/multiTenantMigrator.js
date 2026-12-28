@@ -5,7 +5,26 @@ const logger = require('../utils/logger');
 const { initMasterDB, masterQuery, closeMasterPool } = require('./masterConnection');
 const { runMigrations } = require('./migrationRunner');
 const { assertValidDbName } = require('../tenancy/tenantContext');
-const { getTenantDbCredentials, getOrCreateTenantPool, closeAllPools } = require('../tenancy/tenantPoolManager');
+const { getOrCreateTenantPool, closeAllPools } = require('../tenancy/tenantPoolManager');
+
+/**
+ * Returns privileged provisioning credentials strictly for CREATE DATABASE / initial schema DDL.
+ * Never falls back to TENANT_DB_USER so runtime tenant accounts remain least-privilege.
+ */
+function getProvisionerDbCredentials() {
+  return {
+    host: process.env.PROVISIONER_DB_HOST || process.env.DB_HOST || '127.0.0.1',
+    port: parseInt(process.env.PROVISIONER_DB_PORT || process.env.DB_PORT || '3306', 10),
+    user: process.env.PROVISIONER_DB_USER || process.env.DB_USER,
+    password:
+      process.env.PROVISIONER_DB_PASSWORD !== undefined
+        ? process.env.PROVISIONER_DB_PASSWORD
+        : (process.env.DB_PASSWORD || ''),
+    multipleStatements: true,
+    charset: 'utf8mb4',
+    timezone: '+05:30',
+  };
+}
 
 async function recordTenantMigrationsFromDb(companyId, tenantPool) {
   const [rows] = await tenantPool.query(
@@ -27,7 +46,7 @@ async function recordTenantMigrationsFromDb(companyId, tenantPool) {
 
 async function ensureTenantSchema(company) {
   const safeDb = assertValidDbName(company.db_name);
-  const cfg = getTenantDbCredentials(safeDb);
+  const cfg = getProvisionerDbCredentials();
 
   const schemaConn = await mysql.createConnection({
     host: cfg.host,
@@ -146,6 +165,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  getProvisionerDbCredentials,
   ensureTenantSchema,
   migrateTenant,
   provisionTenantDatabase,

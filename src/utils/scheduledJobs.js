@@ -190,7 +190,9 @@ const startScheduledJobs = () => {
 
         for (const recurring of dueInvoices) {
           try {
-            const result = await recurringService.generateInvoice(recurring.id);
+            const result = await recurringService.generateInvoice(recurring.id, {
+              expectedBillingStart: recurring.next_invoice_date,
+            });
             generated++;
             logger.info(`[CRON] Generated invoice ${result.invoice_number} from recurring #${recurring.id}`);
 

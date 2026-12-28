@@ -17,6 +17,13 @@ const {
 const BASE_BACKUPS_DIR = path.resolve(process.env.BACKUPS_DIR || path.join(process.cwd(), 'backups'));
 const MAGIC_HEADER = Buffer.from('SFBK1\n', 'ascii'); // Format: MAGIC + 4-byte BE header length + JSON header + ciphertext
 
+function applyPosixMode(targetPath, mode) {
+  if (process.platform === 'win32') return;
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch (_) {}
+}
+
 function getBackupsDir(companyIdOverride = undefined) {
   const companyId = companyIdOverride !== undefined ? companyIdOverride : getCurrentCompanyId();
   let segment = 'default';
@@ -34,8 +41,9 @@ function getBackupsDir(companyIdOverride = undefined) {
     throw new Error('Invalid resolved backup directory');
   }
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  applyPosixMode(dir, 0o700);
   return dir;
 }
 
@@ -188,7 +196,11 @@ function readEnvelopeHeader(encPath) {
   }
 }
 
-async function decryptEnvelopeBackupToStream(encPath, masterKeyOverride = null) {
+/**
+ * Streams, decrypts, verifies the full AES-256-GCM auth tag, and decompresses an SFBK1 archive
+ * into a 0600 temporary SQL file with bounded RAM usage. Deletes the temp file on any error.
+ */
+async function decryptEnvelopeBackupToFile(encPath, outputSqlPath, masterKeyOverride = null) {
   const masterKey = masterKeyOverride || getBackupMasterKey();
   const { header, dataOffset } = readEnvelopeHeader(encPath);
 
@@ -213,20 +225,27 @@ async function decryptEnvelopeBackupToStream(encPath, masterKeyOverride = null) 
 
   const fileStream = fs.createReadStream(encPath, { start: dataOffset });
   const gunzip = zlib.createGunzip();
+  const outStream = fs.createWriteStream(outputSqlPath, { mode: 0o600 });
 
-  const chunks = [];
-  await new Promise((resolve, reject) => {
-    fileStream
-      .on('error', reject)
-      .pipe(dataDecipher)
-      .on('error', reject)
-      .pipe(gunzip)
-      .on('error', reject)
-      .on('data', (c) => chunks.push(c))
-      .on('end', resolve);
-  });
+  try {
+    await pipeline(fileStream, dataDecipher, gunzip, outStream);
+    applyPosixMode(outputSqlPath, 0o600);
+    return { header, sqlPath: outputSqlPath };
+  } catch (err) {
+    removeFileQuiet(outputSqlPath);
+    throw err;
+  }
+}
 
-  return { header, sqlBuffer: Buffer.concat(chunks) };
+async function decryptEnvelopeBackupToStream(encPath, masterKeyOverride = null) {
+  const tmpSqlPath = path.join(os.tmpdir(), `sf-dec-${crypto.randomUUID()}.sql`);
+  try {
+    const { header } = await decryptEnvelopeBackupToFile(encPath, tmpSqlPath, masterKeyOverride);
+    const sqlBuffer = fs.readFileSync(tmpSqlPath);
+    return { header, sqlBuffer };
+  } finally {
+    removeFileQuiet(tmpSqlPath);
+  }
 }
 
 async function captureTableRowCounts({ host, port, user, password, database }) {
@@ -338,8 +357,10 @@ async function createBackup(options = {}) {
 }
 
 /**
- * Restores an SFBK1 encrypted backup into a target DB and reconciles row counts
- * against the authenticated manifest stored inside the archive header.
+ * Restores an SFBK1 encrypted backup into a target DB using bounded memory:
+ * 1. Decrypt + gunzip to a 0600 temporary SQL file, verifying AES-GCM auth tag BEFORE any SQL runs.
+ * 2. Stream the verified file into the mysql CLI via a 0600 --defaults-extra-file (no password in argv).
+ * 3. Reconcile row counts table-by-table against the authenticated manifest.
  */
 async function verifyAndRestoreBackup(encPath, options = {}) {
   const host = options.host || process.env.TENANT_DB_HOST || process.env.DB_HOST || '127.0.0.1';
@@ -356,23 +377,62 @@ async function verifyAndRestoreBackup(encPath, options = {}) {
     throw new Error(`Refusing restore into '${targetDb}' without _restore/_test/_drill suffix or allowOverwrite=true`);
   }
 
-  const { header, sqlBuffer } = await decryptEnvelopeBackupToStream(encPath, options.masterKey || null);
-  const admin = await mysql.createConnection({
-    host,
-    port: parseInt(port, 10) || 3306,
-    user,
-    password,
-    multipleStatements: true,
-    charset: 'utf8mb4',
-  });
+  const tmpSqlPath = path.join(os.tmpdir(), `sf-restore-${crypto.randomUUID()}.sql`);
+  let cnfPath = null;
+  let admin = null;
 
   try {
+    // Full AES-GCM verification happens before we create or touch the target database.
+    const { header } = await decryptEnvelopeBackupToFile(encPath, tmpSqlPath, options.masterKey || null);
+
+    admin = await mysql.createConnection({
+      host,
+      port: parseInt(port, 10) || 3306,
+      user,
+      password,
+      multipleStatements: false,
+      charset: 'utf8mb4',
+    });
+
     await admin.query(`DROP DATABASE IF EXISTS \`${targetDb}\``);
     await admin.query(`CREATE DATABASE \`${targetDb}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-    await admin.query(`USE \`${targetDb}\``);
-    await admin.query('SET FOREIGN_KEY_CHECKS = 0');
-    await admin.query(sqlBuffer.toString('utf8'));
-    await admin.query('SET FOREIGN_KEY_CHECKS = 1');
+    await admin.end();
+    admin = null;
+
+    cnfPath = createDefaultsExtraFile({ host, port, user, password });
+    const mysqlBin = findMySqlBinary('mysql');
+
+    await new Promise((resolve, reject) => {
+      const child = spawn(
+        mysqlBin,
+        [
+          `--defaults-extra-file=${cnfPath}`,
+          '--default-character-set=utf8mb4',
+          targetDb,
+        ],
+        { stdio: ['pipe', 'ignore', 'pipe'] }
+      );
+
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) {
+          return reject(new Error(`mysql restore exited with code ${code}: ${stderr.trim()}`));
+        }
+        resolve();
+      });
+
+      const reader = fs.createReadStream(tmpSqlPath);
+      reader.on('error', (readErr) => {
+        child.kill('SIGTERM');
+        reject(readErr);
+      });
+      child.stdin.on('error', () => {});
+      reader.pipe(child.stdin);
+    });
 
     const restoredCounts = await captureTableRowCounts({ host, port, user, password, database: targetDb });
     const expectedCounts = header.row_counts || {};
@@ -394,7 +454,11 @@ async function verifyAndRestoreBackup(encPath, options = {}) {
       mismatches,
     };
   } finally {
-    await admin.end();
+    if (admin) {
+      try { await admin.end(); } catch (_) {}
+    }
+    removeFileQuiet(cnfPath);
+    removeFileQuiet(tmpSqlPath);
   }
 }
 
@@ -459,6 +523,7 @@ module.exports = {
   BASE_BACKUPS_DIR,
   writeEnvelopeEncryptedFile,
   readEnvelopeHeader,
+  decryptEnvelopeBackupToFile,
   decryptEnvelopeBackupToStream,
   verifyAndRestoreBackup,
   captureTableRowCounts,

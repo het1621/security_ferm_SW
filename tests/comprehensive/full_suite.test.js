@@ -403,9 +403,9 @@ describe('Invoices', () => {
     expect(res.body.success).toBe(false);
   });
 
-  test('DELETE /api/invoices/:id — deletes invoice', async () => {
-    const res = await expectStatus('delete', `/api/invoices/${IDs.invoice}`, 200);
-    expect(res.body.success).toBe(true);
+  test('DELETE /api/invoices/:id — refuses deleting invoice with recorded payments', async () => {
+    const res = await expectStatus('delete', `/api/invoices/${IDs.invoice}`, 400);
+    expect(res.body.success).toBe(false);
   });
 });
 
@@ -491,13 +491,19 @@ describe('Payroll', () => {
   test('POST /api/payroll/preview — previews without saving', async () => {
     const res = await expectStatus('post', '/api/payroll/preview', 200, {
       month: new Date().toISOString().slice(0, 7) + '-01',
-      entries: [{ employee_id: IDs.employee || 1, days_worked: 26 }],
+      entries: [{ employee_id: 1, days_worked: 26 }],
     });
     expect(res.body.success).toBe(true);
   });
 
-  test('PUT /api/payroll/:id/mark-paid — marks as paid', async () => {
+  test('PUT /api/payroll/:id/mark-paid — blocks unapproved, then approves and marks as paid', async () => {
     if (!IDs.payroll) return;
+    await expectStatus('put', `/api/payroll/${IDs.payroll}/mark-paid`, 409, {
+      payment_date: new Date().toISOString().split('T')[0],
+      payment_method: 'bank_transfer',
+    });
+    const approveRes = await expectStatus('put', `/api/payroll/${IDs.payroll}/approve`, 200, {});
+    expect(approveRes.body.success).toBe(true);
     const res = await expectStatus('put', `/api/payroll/${IDs.payroll}/mark-paid`, 200, {
       payment_date: new Date().toISOString().split('T')[0],
       payment_method: 'bank_transfer',
@@ -760,7 +766,25 @@ describe('Vouchers', () => {
   });
 
   test('POST /api/vouchers — creates voucher', async () => {
-    const res = await expectStatus('post', '/api/vouchers', 201, payload);
+    const { query } = require('../../src/database/connection');
+    let accts = (await query('SELECT id FROM bank_accounts WHERE is_active = 1 ORDER BY id ASC LIMIT 2')).rows;
+    if (accts.length < 2) {
+      await query(
+        `INSERT INTO bank_accounts (account_name, account_type, opening_balance, is_active)
+         VALUES ('Test Debit Acct', 'cash', 10000, 1)`
+      );
+      await query(
+        `INSERT INTO bank_accounts (account_name, account_type, opening_balance, is_active)
+         VALUES ('Test Credit Acct', 'bank', 10000, 1)`
+      );
+      accts = (await query('SELECT id FROM bank_accounts WHERE is_active = 1 ORDER BY id ASC LIMIT 2')).rows;
+    }
+    const dynamicPayload = {
+      ...payload,
+      debit_account_id: accts[0].id,
+      credit_account_id: accts[1].id,
+    };
+    const res = await expectStatus('post', '/api/vouchers', 201, dynamicPayload);
     expect([200, 201]).toContain(res.status);
     IDs.voucher = res.body.data?.id;
   });
@@ -1175,11 +1199,24 @@ describe('Authorization Boundaries', () => {
   });
 
   test('Admin-only route — employee role gets 403', async () => {
-    const empToken = makeToken({ role: 'employee', userId: 99 });
-    const res = await request(app)
-      .get('/api/auth/users')
-      .set('Authorization', `Bearer ${empToken}`);
-    expect(res.status).toBe(403);
+    const { query } = require('../../src/database/connection');
+    const bcrypt = require('bcryptjs');
+    const empEmail = `emp_boundary_${Date.now()}@test.com`;
+    const hash = await bcrypt.hash('Password123!', 4);
+    const ins = await query(
+      `INSERT INTO users (email, password_hash, full_name, role, is_active, token_version, permissions)
+       VALUES (?, ?, 'Boundary Employee', 'employee', 1, 0, '[]')`,
+      [empEmail, hash]
+    );
+    try {
+      const empToken = makeToken({ role: 'employee', userId: ins.insertId, email: empEmail });
+      const res = await request(app)
+        .get('/api/auth/users')
+        .set('Authorization', `Bearer ${empToken}`);
+      expect(res.status).toBe(403);
+    } finally {
+      await query('DELETE FROM users WHERE id = ?', [ins.insertId]);
+    }
   });
 
   test('Rate limit — login endpoint responds within acceptable error range', async () => {
@@ -1190,33 +1227,15 @@ describe('Authorization Boundaries', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 30. ADAPTER CORRECTNESS (no DB needed)
+// 30. NATIVE MYSQL POOL SAFETY (no SQLite adapter)
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('SQL Adapter — Translation Rules', () => {
-  const { adaptSqlForMySQL } = require('../../src/database/connection');
-  const adapt = adaptSqlForMySQL;
-
-  const cases = [
-    ['ON CONFLICT DO NOTHING → INSERT IGNORE', "INSERT INTO t VALUES(1) ON CONFLICT DO NOTHING", 'INSERT IGNORE INTO'],
-    ['Normal INSERT untouched', "INSERT INTO t VALUES(1)", v => !v.includes('IGNORE')],
-    ["strftime '%Y-%m' → DATE_FORMAT", "strftime('%Y-%m', d)", 'DATE_FORMAT'],
-    ["strftime '%Y' → YEAR()", "strftime('%Y', d)", 'YEAR('],
-    ["strftime '%m' → MONTH()", "strftime('%m', d)", 'MONTH('],
-    ["strftime '%d' → DAY()", "strftime('%d', d)", 'DAY('],
-    ["date('now') → CURDATE()", "date('now')", 'CURDATE()'],
-    ['julianday → DATEDIFF', "CAST(julianday('now') - julianday(due_date) AS INTEGER)", 'DATEDIFF'],
-    ['BEGIN TRANSACTION → START TRANSACTION', 'BEGIN TRANSACTION', 'START TRANSACTION'],
-    ['= true → = 1', 'WHERE is_active = true', '= 1'],
-    ['= false → = 0', 'WHERE is_active = false', '= 0'],
-  ];
-
-  test.each(cases)('%s', (label, input, expected) => {
-    const out = adapt(input);
-    if (typeof expected === 'function') {
-      expect(expected(out)).toBe(true);
-    } else {
-      expect(out).toContain(expected);
-    }
+describe('Native MySQL Pool Configuration', () => {
+  test('getPoolConfig disables multipleStatements and drops SQLite translation adapter', () => {
+    const conn = require('../../src/database/connection');
+    expect(conn.adaptSqlForMySQL).toBeUndefined();
+    const cfg = conn.getPoolConfig();
+    expect(cfg.multipleStatements).toBe(false);
+    expect(cfg.charset).toBe('utf8mb4');
   });
 });

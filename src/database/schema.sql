@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS payroll (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     created_by INT,
     UNIQUE KEY uq_payroll (employee_id, payroll_month),
-    CONSTRAINT chk_payroll_status CHECK (payment_status IN ('pending','paid','cancelled')),
+    CONSTRAINT chk_payroll_status CHECK (payment_status IN ('pending','approved','paid','cancelled')),
     FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE RESTRICT,
     FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 );

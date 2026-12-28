@@ -142,7 +142,7 @@ async function buildBalanceSheet(asOnDate) {
     SELECT c.name as client_name,
            SUM(i.final_amount - COALESCE(i.payment_received, 0)) as amount_due,
            COUNT(i.id) as invoice_count,
-           MAX(DATEDIFF(CURDATE(), i.payment_due_date)) as max_days_overdue
+           MAX(DATEDIFF(CURDATE(), i.due_date)) as max_days_overdue
     FROM invoices i
     JOIN clients c ON i.client_id = c.id
     WHERE i.status NOT IN ('cancelled', 'paid')
@@ -168,7 +168,7 @@ async function buildBalanceSheet(asOnDate) {
     FROM employee_ledger l
     LEFT JOIN payroll p ON l.payroll_id = p.id
     WHERE l.type = 'salary_advance'
-      AND (l.payroll_id IS NULL OR p.payment_status = 'pending')
+      AND (l.payroll_id IS NULL OR p.payment_status IN ('pending', 'approved'))
       AND l.transaction_date <= ?
   `, [asOnDate]);
   const totalAdvances = roundToRupee(parseFloat(advances.rows[0]?.total || 0));
@@ -179,7 +179,7 @@ async function buildBalanceSheet(asOnDate) {
   const salaryPayable = await query(`
     SELECT COALESCE(SUM(net_salary), 0) as total
     FROM payroll
-    WHERE payment_status = 'pending'
+    WHERE payment_status IN ('pending', 'approved')
       AND payroll_month <= ?
   `, [asOnDate]);
   const totalSalaryPayable = roundToRupee(parseFloat(salaryPayable.rows[0]?.total || 0));
@@ -191,7 +191,7 @@ async function buildBalanceSheet(asOnDate) {
       COALESCE(SUM(esi_deduction), 0) as esi_payable,
       COALESCE(SUM(tax_deduction), 0) as tds_payable
     FROM payroll
-    WHERE payment_status = 'pending'
+    WHERE payment_status IN ('pending', 'approved')
       AND payroll_month <= ?
   `, [asOnDate]);
   const pfPayable = roundToRupee(parseFloat(statutoryDues.rows[0]?.pf_payable || 0));

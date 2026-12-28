@@ -33,7 +33,7 @@ router.post('/', authMiddleware, requirePermission('manage_budgets'), async (req
 
     // H7: Duplicate budget check
     const existing = await query(`
-      SELECT id FROM budgets
+      SELECT id FROM entity_budgets
       WHERE entity_type = ? AND (entity_id = ? OR (entity_id IS NULL AND ? IS NULL))
         AND (budget_category = ? OR (budget_category IS NULL AND ? IS NULL))
         AND period_start = ? AND period_end = ?
@@ -44,14 +44,14 @@ router.post('/', authMiddleware, requirePermission('manage_budgets'), async (req
     }
 
     const insertResult = await query(`
-      INSERT INTO budgets (entity_type, entity_id, budget_category, amount, period_start, period_end)
+      INSERT INTO entity_budgets (entity_type, entity_id, budget_category, amount, period_start, period_end)
       VALUES (?, ?, ?, ?, ?, ?)
     `, [entity_type, parsedEntityId, budget_category || null, parsedAmount, period_start, period_end]);
 
     const newId = insertResult.insertId;
     if (!newId) return res.status(201).json({ success: true, message: 'Budget created successfully' });
 
-    const newBudget = await query('SELECT * FROM budgets WHERE id = ?', [newId]);
+    const newBudget = await query('SELECT * FROM entity_budgets WHERE id = ?', [newId]);
 
     // H2: Check if retrieve failed
     if (newBudget.rows.length === 0) {
@@ -100,7 +100,7 @@ router.get('/vs-actual', authMiddleware, requirePermission('view_budgets'), asyn
     const budgetQuery = `
       SELECT b.*,
         COALESCE(SUM(v.amount), 0) as actual_amount
-      FROM budgets b
+      FROM entity_budgets b
       LEFT JOIN vouchers v ON v.status = 'posted'
         AND DATE(v.voucher_date) >= DATE(b.period_start)
         AND DATE(v.voucher_date) <= DATE(b.period_end)
@@ -134,7 +134,7 @@ router.get('/vs-actual', authMiddleware, requirePermission('view_budgets'), asyn
 // 3. Delete a Budget
 router.delete('/:id', authMiddleware, requirePermission('manage_budgets'), async (req, res, next) => {
   try {
-    const result = await query('DELETE FROM budgets WHERE id = ?', [req.params.id]);
+    const result = await query('DELETE FROM entity_budgets WHERE id = ?', [req.params.id]);
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: 'Budget not found' });
     }

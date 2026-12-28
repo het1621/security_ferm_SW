@@ -151,6 +151,10 @@ app.use(createLogger());
 const { tenantResolverMiddleware } = require('./middleware/tenantResolver');
 app.use(tenantResolverMiddleware);
 
+// Double-submit CSRF validation for cookie-authenticated mutating requests
+const { csrfMiddleware } = require('./middleware/csrf');
+app.use(csrfMiddleware);
+
 // Routes
 const authRoutes = require('./routes/auth');
 const employeesRoutes = require('./routes/employees');

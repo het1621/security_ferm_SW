@@ -20,7 +20,6 @@ export const AuthProvider = ({ children }) => {
       } catch {
         console.debug('Session expired or not logged in');
         localStorage.removeItem('user');
-        localStorage.removeItem('token');
       }
       setLoading(false);
     };
@@ -57,10 +56,9 @@ export const AuthProvider = ({ children }) => {
       }
       const response = await api.post('/auth/login', payload);
       
-      // Handle success — refresh token is kept strictly in an HttpOnly cookie
+      // Access and refresh tokens remain strictly in HttpOnly cookies.
       if (response.success || response.data) {
         const userData = response.data;
-        localStorage.setItem('token', userData.token);
         localStorage.setItem('user', JSON.stringify(userData.user));
         setUser(userData.user);
         setError(null);
@@ -85,7 +83,6 @@ export const AuthProvider = ({ children }) => {
     } catch (e) {
       console.warn('Logout request failed, clearing local data:', e);
     } finally {
-      localStorage.removeItem('token');
       localStorage.removeItem('user');
       setUser(null);
       setError(null);

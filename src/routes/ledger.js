@@ -1,7 +1,7 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const { query, pool } = require('../database/connection');
+const { query, getActivePool } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const Joi = require('joi');
 const { logError } = require('../utils/errorLogger');
@@ -123,7 +123,7 @@ router.post('/', async (req, res) => {
     }
 
     // C5: Race condition protection via transaction
-    conn = await pool.getConnection();
+    conn = await getActivePool().getConnection();
     await conn.query('START TRANSACTION');
 
     const [empCheck] = await conn.query('SELECT id FROM employees WHERE id = ? AND is_active = 1 FOR UPDATE', [employee_id]);

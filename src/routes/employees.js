@@ -1,9 +1,11 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const { query } = require('../database/connection');
+const { query, withTransaction } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { requirePlanLimit } = require('../middleware/entitlements');
+const { getTenantEntitlements } = require('../services/saas/billingService');
+const { getCurrentCompanyId } = require('../tenancy/tenantContext');
 const {
   encryptField,
   computeBlindIndex,
@@ -173,7 +175,9 @@ router.get('/:id', async (req, res) => {
 });
 
 // POST /api/employees/import
-router.post('/import', importUpload.single('file'), async (req, res) => {
+router.post('/import', requirePlanLimit('employees'), importUpload.single('file'), async (req, res) => {
+  const MAX_IMPORT_ROWS = 1000;
+  const BATCH_SIZE = 50;
   let filePath = null;
   try {
     if (!req.file) {
@@ -186,63 +190,130 @@ router.post('/import', importUpload.single('file'), async (req, res) => {
     }
     const workbook = new exceljs.Workbook();
     await workbook.xlsx.readFile(filePath);
-    
-    const worksheet = workbook.getWorksheet(1); // Get first sheet
+
+    const worksheet = workbook.getWorksheet(1);
     if (!worksheet) {
       return res.status(400).json({ success: false, message: 'Invalid or empty Excel file' });
     }
 
-    let importedCount = 0;
     let skippedCount = 0;
-    
+    let dataRowCount = 0;
     const rowsToProcess = [];
+    const errors = [];
+
     worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
       if (rowNumber === 1) return; // Skip headers
-      
-      const full_name = row.getCell(1).value?.toString() || '';
-      const phone = row.getCell(2).value?.toString() || '';
-      const email = row.getCell(3).value?.toString() || '';
-      const address = row.getCell(4).value?.toString() || '';
-      const city = row.getCell(5).value?.toString() || '';
-      
+      dataRowCount++;
+      if (dataRowCount > MAX_IMPORT_ROWS) return;
+
+      const full_name = String(row.getCell(1).value ?? '').trim();
+      const phone = String(row.getCell(2).value ?? '').trim();
+      const email = String(row.getCell(3).value ?? '').trim() || null;
+      const address = String(row.getCell(4).value ?? '').trim() || null;
+      const city = String(row.getCell(5).value ?? '').trim() || null;
+      const aadhar_number = String(row.getCell(6).value ?? '').trim() || null;
+      const pan_number = String(row.getCell(7).value ?? '').trim() || null;
+      const bank_account_number = String(row.getCell(8).value ?? '').trim() || null;
+
       if (full_name && phone) {
-        rowsToProcess.push({ full_name, phone, email, address, city });
+        rowsToProcess.push({
+          rowNumber,
+          full_name,
+          phone,
+          email,
+          address,
+          city,
+          aadhar_number,
+          pan_number,
+          bank_account_number,
+        });
       } else {
         skippedCount++;
+        errors.push({ row: rowNumber, reason: 'Missing required full_name or phone' });
       }
     });
 
-    const promises = rowsToProcess.map(async (data) => {
-      const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
-      const employee_id = `EMP-${randomHex}`;
-      const date_of_joining = new Date().toISOString().split('T')[0];
-      return query(
-        `INSERT INTO employees (employee_id, full_name, phone, email, address, city, date_of_joining)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [employee_id, data.full_name, data.phone, data.email, data.address, data.city, date_of_joining]
-      );
-    });
+    if (dataRowCount > MAX_IMPORT_ROWS) {
+      return res.status(400).json({
+        success: false,
+        message: `Workbook exceeds maximum allowed ${MAX_IMPORT_ROWS} data rows`,
+      });
+    }
 
-    const results = await Promise.allSettled(promises);
-    results.forEach(r => {
-      if (r.status === 'fulfilled') importedCount++;
-      else skippedCount++;
-    });
+    if (isMultiTenantEnabled()) {
+      const companyId = req.user?.companyId || getCurrentCompanyId();
+      const entitlements = await getTenantEntitlements(companyId);
+      if (entitlements) {
+        const cntRes = await query('SELECT COUNT(*) AS cnt FROM employees WHERE is_active = 1');
+        const current = Number(cntRes.rows[0]?.cnt || 0);
+        const remaining = Math.max(0, entitlements.max_employees - current);
+        if (rowsToProcess.length > remaining) {
+          return res.status(402).json({
+            success: false,
+            errorCode: 'PLAN_LIMIT_REACHED',
+            message: `Import of ${rowsToProcess.length} employees exceeds remaining quota (${remaining} left of ${entitlements.max_employees} on ${entitlements.plan_name}).`,
+          });
+        }
+      }
+    }
+
+    let importedCount = 0;
+    const date_of_joining = new Date().toISOString().split('T')[0];
+
+    for (let i = 0; i < rowsToProcess.length; i += BATCH_SIZE) {
+      const batch = rowsToProcess.slice(i, i + BATCH_SIZE);
+      await withTransaction(async (tx) => {
+        for (const data of batch) {
+          try {
+            const pii = prepareEmployeePiiWrite({
+              aadhar_number: data.aadhar_number,
+              pan_number: data.pan_number,
+              bank_account_number: data.bank_account_number,
+            });
+            const employee_id = `EMP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+            await tx.query(
+              `INSERT INTO employees (
+                 employee_id, full_name, phone, email, address, city,
+                 aadhar_number, pan_number, bank_account_number,
+                 aadhar_hash, pan_hash, bank_account_hash, date_of_joining
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                employee_id,
+                data.full_name,
+                data.phone,
+                data.email,
+                data.address,
+                data.city,
+                pii.aadhar_number,
+                pii.pan_number,
+                pii.bank_account_number,
+                pii.aadhar_hash,
+                pii.pan_hash,
+                pii.bank_account_hash,
+                date_of_joining,
+              ]
+            );
+            importedCount++;
+          } catch (rowErr) {
+            skippedCount++;
+            errors.push({ row: data.rowNumber, reason: rowErr.message });
+          }
+        }
+      });
+    }
 
     await logAudit(req, 'employees', null, 'create', `Bulk imported ${importedCount} employees`);
 
     res.json({
       success: true,
       message: `Successfully imported ${importedCount} employees. Skipped ${skippedCount} invalid rows.`,
-      data: { imported: importedCount, skipped: skippedCount }
+      data: { imported: importedCount, skipped: skippedCount, errors: errors.slice(0, 50) }
     });
   } catch (error) {
     logger.error('Import error:', error);
     res.status(500).json({ success: false, message: 'Failed to process the import file' });
   } finally {
-    if (filePath && fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
+    removeFileSafe(filePath);
   }
 });
 

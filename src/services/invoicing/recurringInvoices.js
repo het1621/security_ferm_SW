@@ -1,19 +1,36 @@
 /**
  * src/services/invoicing/recurringInvoices.js
- * 
- * Core service for managing recurring invoice templates.
- * Handles CRUD, frequency scheduling, pro-rata calculations,
- * and automatic invoice generation via cron integration.
+ *
+ * Manages recurring invoice templates, scheduling, and transactional
+ * idempotent invoice generation backed by the shared invoice calculator
+ * and atomic FY sequence numbering.
  */
 
-const { query } = require('../../database/connection');
-const { calculateNextDate, daysInMonth, today } = require('../utils/dateCalculator');
-const { add, subtract, multiply, divide, percentage, isPositive, toDecimal } = require('../utils/decimalMath');
-const Decimal = require('decimal.js');
+const { query, withTransaction } = require('../../database/connection');
+const { calculateNextDate, today } = require('../utils/dateCalculator');
+const { calculateInvoiceAmounts, parseIsoDateStrict } = require('./invoiceCalculator');
+const {
+  generateInvoiceNumberAtomic,
+  recordFinancialAudit,
+  addDaysIso,
+} = require('./invoiceService');
 const logger = require('../../utils/logger');
 
-class RecurringInvoiceService {
+function toIsoDateString(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return value.slice(0, 10);
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value).slice(0, 10);
+}
 
+function makeHttpError(statusCode, errorCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.errorCode = errorCode;
+  return err;
+}
+
+class RecurringInvoiceService {
   /**
    * Create a new recurring invoice template.
    */
@@ -33,23 +50,22 @@ class RecurringInvoiceService {
       invoice_notes = null,
     } = data;
 
-    // Calculate first invoice date (same as start_date)
-    const next_invoice_date = start_date;
+    const cleanStart = toIsoDateString(start_date);
+    const cleanEnd = end_date ? toIsoDateString(end_date) : null;
 
     const result = await query(
-      `INSERT INTO recurring_invoices 
+      `INSERT INTO recurring_invoices
         (client_id, monthly_rate, tax_type, discount_amount, is_rcm_applicable,
          frequency, start_date, end_date, next_invoice_date, auto_generate,
          reminder_days, invoice_description, invoice_notes, status, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
       [
         client_id, monthly_rate, tax_type, discount_amount, is_rcm_applicable,
-        frequency, start_date, end_date, next_invoice_date, auto_generate,
+        frequency, cleanStart, cleanEnd, cleanStart, auto_generate,
         reminder_days, invoice_description, invoice_notes, userId,
       ]
     );
 
-    // Log the creation
     const newId = result.insertId;
     if (newId) {
       await this._log(newId, null, 'CREATED', `Recurring invoice created with ${frequency} frequency`);
@@ -63,7 +79,7 @@ class RecurringInvoiceService {
    */
   async findById(id) {
     const result = await query(
-      `SELECT ri.*, c.name as client_name, c.email as client_email, 
+      `SELECT ri.*, c.name as client_name, c.email as client_email,
               c.monthly_rate as client_monthly_rate, c.city as client_city,
               u.full_name as created_by_name
        FROM recurring_invoices ri
@@ -109,9 +125,9 @@ class RecurringInvoiceService {
     return {
       data: result.rows,
       pagination: {
-        total: parseInt(countResult.rows[0].count),
-        page: parseInt(page),
-        limit: parseInt(limit),
+        total: parseInt(countResult.rows[0].count, 10),
+        page: parseInt(page, 10),
+        limit: parseInt(limit, 10),
       },
     };
   }
@@ -121,7 +137,7 @@ class RecurringInvoiceService {
    */
   async update(id, data) {
     const existing = await this.findById(id);
-    if (!existing) throw new Error('Recurring invoice not found');
+    if (!existing) throw makeHttpError(404, 'NOT_FOUND', 'Recurring invoice not found');
 
     const fields = [];
     const params = [];
@@ -135,7 +151,7 @@ class RecurringInvoiceService {
     for (const field of allowedFields) {
       if (data[field] !== undefined) {
         fields.push(`${field} = ?`);
-        params.push(data[field]);
+        params.push(field === 'end_date' && data[field] ? toIsoDateString(data[field]) : data[field]);
       }
     }
 
@@ -159,7 +175,7 @@ class RecurringInvoiceService {
    */
   async delete(id) {
     const existing = await this.findById(id);
-    if (!existing) throw new Error('Recurring invoice not found');
+    if (!existing) throw makeHttpError(404, 'NOT_FOUND', 'Recurring invoice not found');
 
     await query(
       `UPDATE recurring_invoices SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
@@ -175,8 +191,8 @@ class RecurringInvoiceService {
    */
   async pause(id) {
     const existing = await this.findById(id);
-    if (!existing) throw new Error('Recurring invoice not found');
-    if (existing.status !== 'active') throw new Error('Only active recurring invoices can be paused');
+    if (!existing) throw makeHttpError(404, 'NOT_FOUND', 'Recurring invoice not found');
+    if (existing.status !== 'active') throw makeHttpError(400, 'INVALID_STATUS', 'Only active recurring invoices can be paused');
 
     await query(
       `UPDATE recurring_invoices SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
@@ -192,15 +208,14 @@ class RecurringInvoiceService {
    */
   async resume(id) {
     const existing = await this.findById(id);
-    if (!existing) throw new Error('Recurring invoice not found');
-    if (existing.status !== 'paused') throw new Error('Only paused recurring invoices can be resumed');
+    if (!existing) throw makeHttpError(404, 'NOT_FOUND', 'Recurring invoice not found');
+    if (existing.status !== 'paused') throw makeHttpError(400, 'INVALID_STATUS', 'Only paused recurring invoices can be resumed');
 
-    // Recalculate next invoice date from today
     const nextDate = calculateNextDate(today(), existing.frequency);
 
     await query(
-      `UPDATE recurring_invoices 
-       SET status = 'active', next_invoice_date = ?, updated_at = CURRENT_TIMESTAMP 
+      `UPDATE recurring_invoices
+       SET status = 'active', next_invoice_date = ?, updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
       [nextDate, id]
     );
@@ -210,110 +225,159 @@ class RecurringInvoiceService {
   }
 
   /**
-   * Generate an invoice NOW from a recurring template.
-   * This is the core generation logic used by both manual trigger and cron job.
+   * Generate an invoice atomically and idempotently from a recurring template.
+   * Locks the template row, checks for duplicate billing period, calculates
+   * amounts via the shared invoiceCalculator, assigns an atomic FY invoice number,
+   * inserts invoice + recurring log + financial audit, and advances next_invoice_date
+   * inside one transaction.
    */
-  async generateInvoice(id) {
-    const recurring = await this.findById(id);
-    if (!recurring) throw new Error('Recurring invoice not found');
-    if (recurring.status === 'cancelled') throw new Error('Cannot generate from cancelled recurring invoice');
+  async generateInvoice(id, options = {}) {
+    const todayDate = options.invoiceDate ? toIsoDateString(options.invoiceDate) : today();
 
-    // Calculate billing period
-    const billingStart = recurring.next_invoice_date;
-    const billingEnd = this._calculateBillingEnd(billingStart, recurring.frequency);
+    try {
+      return await withTransaction(async (tx) => {
+        const lockRes = await tx.query(
+          `SELECT * FROM recurring_invoices WHERE id = ? FOR UPDATE`,
+          [id]
+        );
+        if (lockRes.rows.length === 0) {
+          throw makeHttpError(404, 'NOT_FOUND', 'Recurring invoice not found');
+        }
+        const recurring = lockRes.rows[0];
+        if (recurring.status === 'cancelled') {
+          throw makeHttpError(400, 'CANCELLED_TEMPLATE', 'Cannot generate from cancelled recurring invoice');
+        }
 
-    // Calculate amounts using existing invoice logic pattern
-    const monthlyRate = new Decimal(recurring.monthly_rate);
-    const startDate = new Date(billingStart);
-    const endDate = new Date(billingEnd);
-    const daysInPeriod = Math.ceil((endDate - startDate) / (1000 * 60 * 60 * 24)) + 1;
-    const totalDaysInMonth = daysInMonth(startDate.getMonth() + 1, startDate.getFullYear());
+        const billingStart = toIsoDateString(recurring.next_invoice_date);
+        if (options.expectedBillingStart && billingStart !== toIsoDateString(options.expectedBillingStart)) {
+          throw makeHttpError(
+            409,
+            'BILLING_PERIOD_ALREADY_GENERATED',
+            `Billing period ${toIsoDateString(options.expectedBillingStart)} was already processed (next due: ${billingStart})`
+          );
+        }
+        const billingEnd = this._calculateBillingEnd(billingStart, recurring.frequency);
 
-    const dailyRate = monthlyRate.dividedBy(totalDaysInMonth);
-    const amountSubtotal = dailyRate.times(daysInPeriod).toDecimalPlaces(2);
+        const dupRes = await tx.query(
+          `SELECT id, generated_invoice_id
+           FROM recurring_invoice_log
+           WHERE recurring_invoice_id = ?
+             AND billing_period_start = ?
+             AND billing_period_end = ?
+           LIMIT 1`,
+          [id, billingStart, billingEnd]
+        );
+        if (dupRes.rows.length > 0) {
+          throw makeHttpError(
+            409,
+            'BILLING_PERIOD_ALREADY_GENERATED',
+            `Invoice already generated for period ${billingStart} to ${billingEnd}`
+          );
+        }
 
-    const discountDec = new Decimal(recurring.discount_amount || 0);
-    const taxableAmount = Decimal.max(amountSubtotal.minus(discountDec), 0);
+        const amounts = calculateInvoiceAmounts(
+          recurring.monthly_rate,
+          billingStart,
+          billingEnd,
+          recurring.tax_type,
+          recurring.discount_amount || 0,
+          Boolean(recurring.is_rcm_applicable)
+        );
 
-    let cgst = new Decimal(0), sgst = new Decimal(0), igst = new Decimal(0);
-    if (recurring.tax_type === 'cgst_sgst') {
-      cgst = taxableAmount.times(0.09).toDecimalPlaces(2);
-      sgst = taxableAmount.times(0.09).toDecimalPlaces(2);
-    } else if (recurring.tax_type === 'igst') {
-      igst = taxableAmount.times(0.18).toDecimalPlaces(2);
+        const invoiceNumber = await generateInvoiceNumberAtomic(tx, todayDate);
+        const dueDate = addDaysIso(todayDate, 15);
+
+        const invoiceResult = await tx.query(
+          `INSERT INTO invoices
+            (client_id, invoice_number, invoice_date, due_date, billing_period_start, billing_period_end,
+             amount_subtotal, tax_rate, tax_amount, total_amount, discount_amount, final_amount,
+             payment_received, payment_due, tax_type, cgst_amount, sgst_amount, igst_amount,
+             is_rcm_applicable, status, recurring_invoice_id, is_recurring, notes, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?)`,
+          [
+            recurring.client_id,
+            invoiceNumber,
+            todayDate,
+            dueDate,
+            billingStart,
+            billingEnd,
+            amounts.amount_subtotal,
+            amounts.tax_rate,
+            amounts.tax_amount,
+            amounts.total_amount,
+            amounts.discount_amount,
+            amounts.final_amount,
+            amounts.final_amount,
+            amounts.tax_type,
+            amounts.cgst_amount,
+            amounts.sgst_amount,
+            amounts.igst_amount,
+            amounts.is_rcm_applicable,
+            id,
+            recurring.invoice_notes || recurring.invoice_description || null,
+            options.actorId || recurring.created_by || null,
+          ]
+        );
+
+        const generatedInvoiceId = invoiceResult.insertId;
+
+        await tx.query(
+          `INSERT INTO recurring_invoice_log
+            (recurring_invoice_id, generated_invoice_id, billing_period_start, billing_period_end, action, details)
+           VALUES (?, ?, ?, ?, 'INVOICE_GENERATED', ?)`,
+          [
+            id,
+            generatedInvoiceId,
+            billingStart,
+            billingEnd,
+            `Invoice ${invoiceNumber} generated for period ${billingStart} to ${billingEnd}, amount: Rs. ${amounts.final_amount}`,
+          ]
+        );
+
+        const nextDate = calculateNextDate(billingStart, recurring.frequency);
+        const endDateStr = recurring.end_date ? toIsoDateString(recurring.end_date) : null;
+        const newStatus = endDateStr && nextDate > endDateStr ? 'expired' : 'active';
+
+        await tx.query(
+          `UPDATE recurring_invoices
+           SET next_invoice_date = ?, last_invoice_date = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`,
+          [nextDate, todayDate, newStatus, id]
+        );
+
+        await recordFinancialAudit(tx, {
+          entityType: 'invoice',
+          entityId: generatedInvoiceId,
+          eventType: 'recurring_invoice_created',
+          amount: amounts.final_amount,
+          payload: {
+            recurring_invoice_id: id,
+            invoice_number: invoiceNumber,
+            billing_period_start: billingStart,
+            billing_period_end: billingEnd,
+            tax_type: amounts.tax_type,
+            tax_rate: amounts.tax_rate,
+          },
+          actorId: options.actorId || recurring.created_by || null,
+        });
+
+        return {
+          recurring_invoice_id: id,
+          generated_invoice_id: generatedInvoiceId,
+          invoice_number: invoiceNumber,
+          amount: amounts.final_amount,
+          amounts,
+          billing_period: { start: billingStart, end: billingEnd },
+          next_invoice_date: nextDate,
+          status: newStatus,
+        };
+      });
+    } catch (err) {
+      if (err.code === 'ER_DUP_ENTRY' && String(err.message || '').includes('uq_recurring_billing_period')) {
+        throw makeHttpError(409, 'BILLING_PERIOD_ALREADY_GENERATED', 'Invoice already generated for this billing period');
+      }
+      throw err;
     }
-
-    let totalAmount = taxableAmount;
-    if (!recurring.is_rcm_applicable) {
-      totalAmount = totalAmount.plus(cgst).plus(sgst).plus(igst);
-    }
-    const finalAmount = totalAmount.toDecimalPlaces(2);
-
-    // Generate invoice number
-    const invoiceNumber = await this._generateInvoiceNumber(startDate);
-
-    const todayDate = today();
-    const dueDate = calculateNextDate(todayDate, 'biweekly'); // Net 15
-
-    // Insert invoice
-    const invoiceResult = await query(
-      `INSERT INTO invoices 
-        (client_id, invoice_number, invoice_date, due_date, billing_period_start, billing_period_end,
-         amount_subtotal, tax_rate, tax_amount, cgst_amount, sgst_amount, igst_amount,
-         discount_amount, final_amount, payment_due, status, 
-         recurring_invoice_id, is_recurring, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?)`,
-      [
-        recurring.client_id,
-        invoiceNumber,
-        todayDate,
-        dueDate,
-        billingStart,
-        billingEnd,
-        parseFloat(amountSubtotal.toString()),
-        recurring.tax_type === 'none' ? 0 : 18,
-        parseFloat(cgst.plus(sgst).plus(igst).toString()),
-        parseFloat(cgst.toString()),
-        parseFloat(sgst.toString()),
-        parseFloat(igst.toString()),
-        parseFloat(discountDec.toString()),
-        parseFloat(finalAmount.toString()),
-        parseFloat(finalAmount.toString()),
-        id,
-        recurring.created_by,
-      ]
-    );
-
-    const generatedInvoiceId = invoiceResult.insertId;
-
-    // Update recurring invoice: advance next_invoice_date
-    const nextDate = calculateNextDate(billingStart, recurring.frequency);
-
-    // Check if we've passed the end date
-    let newStatus = 'active';
-    if (recurring.end_date && nextDate > recurring.end_date) {
-      newStatus = 'expired';
-    }
-
-    await query(
-      `UPDATE recurring_invoices 
-       SET next_invoice_date = ?, last_invoice_date = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [nextDate, todayDate, newStatus, id]
-    );
-
-    await this._log(id, generatedInvoiceId, 'INVOICE_GENERATED',
-      `Invoice ${invoiceNumber} generated for period ${billingStart} to ${billingEnd}, amount: ₹${finalAmount}`);
-
-    return {
-      recurring_invoice_id: id,
-      generated_invoice_id: generatedInvoiceId,
-      invoice_number: invoiceNumber,
-      amount: parseFloat(finalAmount.toString()),
-      billing_period: { start: billingStart, end: billingEnd },
-      next_invoice_date: nextDate,
-      status: newStatus,
-    };
   }
 
   /**
@@ -372,7 +436,7 @@ class RecurringInvoiceService {
    */
   async getDashboardStats() {
     const stats = await query(
-      `SELECT 
+      `SELECT
          COUNT(*) as total,
          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
          SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) as paused,
@@ -399,81 +463,35 @@ class RecurringInvoiceService {
     };
   }
 
-  // Private Helpers
-
   /**
-   * Calculate billing period end date based on frequency.
+   * Calculate billing period end date in UTC to avoid timezone off-by-one shifts.
    */
   _calculateBillingEnd(startDate, frequency) {
-    const start = new Date(startDate);
+    const clean = toIsoDateString(startDate);
+    const { y, m, d } = parseIsoDateStrict(clean, 'billing_period_start');
     let end;
     switch (frequency) {
       case 'weekly':
-        end = new Date(start);
-        end.setDate(end.getDate() + 6);
+        end = new Date(Date.UTC(y, m - 1, d + 6));
         break;
       case 'biweekly':
-        end = new Date(start);
-        end.setDate(end.getDate() + 13);
+        end = new Date(Date.UTC(y, m - 1, d + 13));
         break;
       case 'monthly':
-        end = new Date(start.getFullYear(), start.getMonth() + 1, 0); // Last day of month
+        end = new Date(Date.UTC(y, m, 0));
         break;
       case 'quarterly':
-        end = new Date(start.getFullYear(), start.getMonth() + 3, 0);
+        end = new Date(Date.UTC(y, m + 2, 0));
         break;
       case 'yearly':
-        end = new Date(start.getFullYear() + 1, start.getMonth(), 0);
+        end = new Date(Date.UTC(y + 1, m - 1, 0));
         break;
       default:
-        end = new Date(start.getFullYear(), start.getMonth() + 1, 0);
+        end = new Date(Date.UTC(y, m, 0));
     }
-    // Format as YYYY-MM-DD using local date parts (avoid UTC timezone shift)
-    const y = end.getFullYear();
-    const m = String(end.getMonth() + 1).padStart(2, '0');
-    const d = String(end.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    return end.toISOString().slice(0, 10);
   }
 
-  /**
-   * Generate a unique invoice number (matches existing pattern from invoices.js).
-   */
-  async _generateInvoiceNumber(date) {
-    const targetDate = date instanceof Date ? date : new Date(date);
-    const year = targetDate.getFullYear();
-    const month = targetDate.getMonth() + 1;
-    const shortYear = year.toString().slice(-2);
-    const padMonth = String(month).padStart(2, '0');
-    const prefix = `INV-${shortYear}${padMonth}-`;
-
-    const fyStartYear = month < 4 ? year - 1 : year;
-    const fyStartDate = `${fyStartYear}-04-01`;
-    const fyEndDate = `${fyStartYear + 1}-04-01`;
-
-    const result = await query(
-      `SELECT invoice_number FROM invoices 
-       WHERE invoice_number LIKE 'INV-%' 
-         AND invoice_date >= ? 
-         AND invoice_date < ?
-       ORDER BY id DESC LIMIT 1`,
-      [fyStartDate, fyEndDate]
-    );
-
-    let sequence = 1;
-    if (result.rows.length > 0) {
-      const parts = result.rows[0].invoice_number.split('-');
-      if (parts.length >= 3) {
-        const lastSeq = parseInt(parts[parts.length - 1], 10);
-        if (!isNaN(lastSeq)) sequence = lastSeq + 1;
-      }
-    }
-
-    return `${prefix}${sequence.toString().padStart(4, '0')}`;
-  }
-
-  /**
-   * Log recurring invoice actions.
-   */
   async _log(recurringInvoiceId, generatedInvoiceId, action, details) {
     try {
       await query(

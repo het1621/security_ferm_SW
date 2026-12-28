@@ -247,12 +247,21 @@ router.post('/:id/resume', async (req, res) => {
 
 router.post('/:id/generate', async (req, res) => {
   try {
-    const result = await recurringInvoiceService.generateInvoice(parseInt(req.params.id));
-    logger.info(`📄 Invoice generated from recurring template: ${result.invoice_number}`);
+    const recurringId = parseInt(req.params.id, 10);
+    const snapshot = await recurringInvoiceService.findById(recurringId);
+    if (!snapshot) {
+      return res.status(404).json({ success: false, message: 'Recurring invoice not found' });
+    }
+    const expectedBillingStart = req.body?.billing_period_start || snapshot.next_invoice_date;
+    const result = await recurringInvoiceService.generateInvoice(recurringId, {
+      actorId: req.user.userId,
+      expectedBillingStart,
+    });
+    logger.info(`Invoice generated from recurring template: ${result.invoice_number}`);
 
     // Try to send email notification
     try {
-      const recurring = await recurringInvoiceService.findById(parseInt(req.params.id));
+      const recurring = await recurringInvoiceService.findById(recurringId);
       if (recurring && recurring.client_email) {
         await sendEmail({
           to: recurring.client_email,
@@ -274,8 +283,12 @@ router.post('/:id/generate', async (req, res) => {
       feature: 'recurring-invoices',
       extra: { message: 'Failed to generate invoice:' }
     });
-    const status = err.message.includes('not found') ? 404 : 400;
-    res.status(status).json({ success: false, message: err.message });
+    const status = err.statusCode || (err.message.includes('not found') ? 404 : 400);
+    res.status(status).json({
+      success: false,
+      ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+      message: err.message,
+    });
   }
 });
 

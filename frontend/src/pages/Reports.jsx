@@ -314,11 +314,9 @@ export default function Reports() {
 
   const downloadRawData = async (type) => {
     try {
-      const token = localStorage.getItem('token');
       const baseUrl = getApiBaseUrl();
       const url = `${baseUrl}/reports/export-excel?type=${encodeURIComponent(type)}&from_date=${encodeURIComponent(dateRange.from_date)}&to_date=${encodeURIComponent(dateRange.to_date)}`;
       const res = await fetch(url, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
         credentials: 'include',
       });
       if (!res.ok) throw new Error('Export failed');

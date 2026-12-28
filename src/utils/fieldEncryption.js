@@ -178,6 +178,10 @@ function sanitizeEmployeePii(emp, { reveal = false } = {}) {
   return out;
 }
 
+function projectEmployeePii(record, { reveal = false } = {}) {
+  return sanitizeEmployeePii(record, { reveal });
+}
+
 module.exports = {
   CIPHER_ALGO,
   ENVELOPE_PREFIX,
@@ -191,4 +195,5 @@ module.exports = {
   maskPan,
   maskBankAccount,
   sanitizeEmployeePii,
+  projectEmployeePii,
 };

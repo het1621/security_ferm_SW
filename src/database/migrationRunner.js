@@ -170,25 +170,6 @@ async function runMigrations(pool, queryFn) {
   return { applied: appliedCount, skipped: migrations.length - appliedCount };
 }
 
-if (require.main === module) {
-  require('dotenv').config();
-  const { initDB, pool } = require('./connection');
-  const dbName = process.env.DB_NAME || 'security_firm_db';
-  const dbHost = process.env.DB_HOST || '127.0.0.1';
-  console.log(`Running migrations on mysql://${dbHost}/${dbName}...`);
-  initDB()
-    .then(async () => {
-      if (pool) await pool.end();
-      console.log('Migrations complete.');
-      process.exit(0);
-    })
-    .catch(async (err) => {
-      console.error('Migration failed:', err.message);
-      if (pool) await pool.end().catch(() => {});
-      process.exit(1);
-    });
-}
-
 module.exports = {
   runMigrations,
   getMigrationFiles,
@@ -196,3 +177,23 @@ module.exports = {
   splitSqlStatements,
   ensureMigrationsTable,
 };
+
+// CLI execution must run after exports so connection.js does not hit an uninitialized circular import.
+if (require.main === module) {
+  require('dotenv').config();
+  const connection = require('./connection');
+  const dbName = process.env.DB_NAME || 'security_firm_db';
+  const dbHost = process.env.DB_HOST || '127.0.0.1';
+  console.log(`Running migrations on mysql://${dbHost}/${dbName}...`);
+  connection.initDB()
+    .then(async () => {
+      await connection.pool?.end();
+      console.log('Migrations complete.');
+      process.exit(0);
+    })
+    .catch(async (err) => {
+      console.error('Migration failed:', err.message);
+      await connection.pool?.end().catch(() => {});
+      process.exit(1);
+    });
+}

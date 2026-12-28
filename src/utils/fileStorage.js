@@ -34,9 +34,27 @@ function getTenantPublicDir(...subparts) {
   return path.join(getPublicAssetsRoot(), getTenantScopeSegment(), ...subparts);
 }
 
-function ensureDir(dirPath) {
+function applyPosixMode(targetPath, mode) {
+  if (process.platform === 'win32') return;
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch (_) {}
+}
+
+function isInsidePrivateRoot(targetPath) {
+  const privateRoot = path.resolve(getPrivateUploadRoot());
+  const resolved = path.resolve(targetPath);
+  return resolved === privateRoot || resolved.startsWith(privateRoot + path.sep);
+}
+
+function ensureDir(dirPath, { privateDir = null } = {}) {
+  const isPrivate = privateDir !== null ? Boolean(privateDir) : isInsidePrivateRoot(dirPath);
+  const mode = isPrivate ? 0o700 : 0o755;
   if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
+    fs.mkdirSync(dirPath, { recursive: true, mode });
+  }
+  if (isPrivate) {
+    applyPosixMode(dirPath, 0o700);
   }
   return dirPath;
 }
@@ -143,6 +161,9 @@ function validateUploadedFile(filePath, allowedKeys) {
     if (!matchesMagicBytes(slice, ext)) {
       return { valid: false, reason: 'File contents do not match the declared file type' };
     }
+    if (isInsidePrivateRoot(filePath)) {
+      applyPosixMode(filePath, 0o600);
+    }
     return { valid: true, mime: EXT_TO_CANONICAL_MIME[ext] || 'application/octet-stream' };
   } catch (err) {
     return { valid: false, reason: `Unable to read uploaded file: ${err.message}` };
@@ -233,6 +254,8 @@ module.exports = {
   getTenantPrivateDir,
   getTenantPublicDir,
   ensureDir,
+  applyPosixMode,
+  isInsidePrivateRoot,
   resolveSafePath,
   sanitizeDownloadFilename,
   validateUploadedFile,

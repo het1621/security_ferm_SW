@@ -549,9 +549,8 @@ export default function Employees() {
                             onClick={async (e) => {
                               e.preventDefault();
                               try {
-                                const token = localStorage.getItem('token');
                                 const dlRes = await fetch(`${getServerBaseUrl()}/api/employees/${editingEmp.id}/docs/${doc.id}/download`, {
-                                  headers: { Authorization: `Bearer ${token}` }
+                                  credentials: 'include',
                                 });
                                 if (dlRes.ok) {
                                   const blob = await dlRes.blob();

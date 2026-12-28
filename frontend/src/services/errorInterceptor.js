@@ -5,6 +5,7 @@
 
 import axios from 'axios';
 import { getApiBaseUrl } from '../utils/apiUrl';
+import { getCsrfHeaders } from '../utils/csrf';
 
 class ErrorInterceptor {
   constructor() {
@@ -73,17 +74,15 @@ class ErrorInterceptor {
     );
   }
 
-  // Send error to backend
+  // Send error to backend using HttpOnly cookie auth + CSRF header
   async logFrontendError(errorData) {
     try {
-      const token = localStorage.getItem('token');
-
       await axios.post(`${getApiBaseUrl()}/errors`, errorData, {
         withCredentials: true,
         headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          'Content-Type': 'application/json'
-        }
+          'Content-Type': 'application/json',
+          ...getCsrfHeaders(),
+        },
       });
     } catch (err) {
       // Fallback: log to browser console if backend logging fails
