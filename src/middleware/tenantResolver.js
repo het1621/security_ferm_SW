@@ -38,8 +38,8 @@ async function tenantResolverMiddleware(req, res, next) {
     return next();
   }
 
-  // Health checks stay reachable without tenant lookup
-  if (req.path === '/health') {
+  // Health checks and master-DB email verification tokens stay reachable without tenant lookup
+  if (req.path === '/health' || req.path.startsWith('/api/saas/verify-email/')) {
     return next();
   }
 

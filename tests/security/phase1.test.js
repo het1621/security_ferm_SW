@@ -191,14 +191,15 @@ describe('Phase 1 Security Remediation', () => {
     });
 
     test('passes production check with least-privilege DB user, password, origins, and encryption keys', () => {
+      const crypto = require('crypto');
       process.env.NODE_ENV = 'production';
-      process.env.JWT_SECRET = 'a'.repeat(40);
+      process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
       process.env.DB_NAME = 'prod_db';
       process.env.DB_USER = 'security_app';
       process.env.DB_PASSWORD = 'strong-random-password-123';
       process.env.ALLOWED_ORIGINS = 'https://app.example.in';
-      process.env.DATA_ENCRYPTION_KEY = 'a'.repeat(64);
-      process.env.BACKUP_ENCRYPTION_KEY = 'b'.repeat(64);
+      process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+      process.env.BACKUP_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
       expect(runStartupSecurityCheck()).toBe(true);
     });
   });

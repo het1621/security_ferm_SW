@@ -184,12 +184,16 @@ async function registerCompany({
     );
     invalidateTenantCache(company.id);
 
-    // Best-effort verification email (do not fail signup if SMTP is not set up in dev)
-    const baseDomain = process.env.BASE_DOMAIN || '';
+    // Send email verification to the CENTRAL app domain (never the pending_verification
+    // tenant subdomain, which tenantResolver blocks until verification completes).
+    const baseDomain = (process.env.BASE_DOMAIN || '').trim().replace(/\/+$/, '');
+    const centralAppUrl = baseDomain
+      ? `https://${baseDomain}`
+      : (process.env.FRONTEND_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
     const workspaceUrl = baseDomain
       ? `https://${slug}.${baseDomain}`
-      : (process.env.FRONTEND_URL || 'http://localhost:5173');
-    const verifyUrl = `${workspaceUrl}/#/verify-email/${rawVerifyToken}`;
+      : centralAppUrl;
+    const verifyUrl = `${centralAppUrl}/#/verify-email/${rawVerifyToken}`;
 
     let emailSent = false;
     try {

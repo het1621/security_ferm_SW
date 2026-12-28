@@ -115,7 +115,7 @@ describe('Phase 6 Data Protection, Encrypted Backups & DPDP Compliance', () => {
 
   test('startupSecurityCheck fails closed in production when encryption keys are missing', () => {
     process.env.NODE_ENV = 'production';
-    process.env.JWT_SECRET = 'x'.repeat(48);
+    process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
     process.env.DB_USER = 'security_app';
     process.env.DB_PASSWORD = 'StrongPassword123!';
     process.env.DB_NAME = 'security_firm_db';

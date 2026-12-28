@@ -194,7 +194,7 @@ function calculateInvoiceAmounts(
   monthlyRate,
   billingPeriodStart,
   billingPeriodEnd,
-  taxType = 'none',
+  taxType = undefined,
   discountAmount = 0,
   isRcmApplicable = false,
   options = {}

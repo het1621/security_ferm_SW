@@ -3,6 +3,157 @@ const cron = require('node-cron');
 const { query, withTransaction } = require('../database/connection');
 const { sendEmail } = require('./email');
 const { runForEachActiveTenant } = require('../tenancy/tenantJobRunner');
+const { calculateInvoiceAmounts, resolveTaxConfig } = require('../services/invoicing/invoiceCalculator');
+const {
+  generateInvoiceNumberAtomic,
+  recordFinancialAudit,
+  addDaysIso,
+} = require('../services/invoicing/invoiceService');
+
+function getNextMonthBillingPeriod(referenceDate = new Date()) {
+  const year = referenceDate.getUTCFullYear();
+  const month0 = referenceDate.getUTCMonth(); // 0..11
+  const invoiceDate = referenceDate.toISOString().slice(0, 10);
+  const startDt = new Date(Date.UTC(year, month0 + 1, 1));
+  const endDt = new Date(Date.UTC(year, month0 + 2, 0));
+  return {
+    invoiceDate,
+    dueDate: addDaysIso(invoiceDate, 15),
+    billingStart: startDt.toISOString().slice(0, 10),
+    billingEnd: endDt.toISOString().slice(0, 10),
+  };
+}
+
+/**
+ * Generates draft invoices for active clients for the upcoming calendar month
+ * using the canonical invoiceCalculator, atomic FY numbering, exact-period
+ * idempotency inside a single transaction, and financial audit logging.
+ */
+async function runMonthlyAutoInvoices(referenceDate = new Date()) {
+  const clientsResult = await query('SELECT id FROM clients WHERE is_active = 1 ORDER BY id ASC');
+  const activeClients = clientsResult.rows;
+
+  if (activeClients.length === 0) {
+    logger.info('[CRON] No active clients found.');
+    return { created: 0, skipped: 0, errors: 0 };
+  }
+
+  const { invoiceDate, dueDate, billingStart, billingEnd } = getNextMonthBillingPeriod(referenceDate);
+  const orgStateCode = process.env.ORG_STATE_CODE || null;
+
+  let createdCount = 0;
+  let skippedCount = 0;
+  let errorCount = 0;
+
+  for (const { id: clientId } of activeClients) {
+    try {
+      const outcome = await withTransaction(async (tx) => {
+        const clientRes = await tx.query(
+          'SELECT id, monthly_rate, state, is_active FROM clients WHERE id = ? FOR UPDATE',
+          [clientId]
+        );
+        if (clientRes.rows.length === 0 || !clientRes.rows[0].is_active) {
+          return 'skipped';
+        }
+        const client = clientRes.rows[0];
+        const monthlyRate = parseFloat(client.monthly_rate);
+        if (!Number.isFinite(monthlyRate) || monthlyRate <= 0) {
+          return 'skipped';
+        }
+
+        // Exact target period check prevents one month's invoice from skipping next month.
+        const checkExists = await tx.query(
+          `SELECT id FROM invoices
+           WHERE client_id = ?
+             AND billing_period_start = ?
+             AND billing_period_end = ?
+             AND status <> 'cancelled'
+           LIMIT 1`,
+          [client.id, billingStart, billingEnd]
+        );
+        if (checkExists.rows.length > 0) {
+          return 'skipped';
+        }
+
+        const taxCfg = resolveTaxConfig({
+          tax_rate: 18,
+          client_state_code: client.state || null,
+          org_state_code: orgStateCode,
+        });
+        const amounts = calculateInvoiceAmounts(
+          monthlyRate,
+          billingStart,
+          billingEnd,
+          taxCfg.tax_type,
+          0,
+          false,
+          {
+            tax_rate: taxCfg.tax_rate,
+            client_state_code: client.state || null,
+            org_state_code: orgStateCode,
+          }
+        );
+
+        const invoiceNumber = await generateInvoiceNumberAtomic(tx, invoiceDate);
+
+        const ins = await tx.query(
+          `INSERT INTO invoices
+           (client_id, invoice_number, invoice_date, due_date, billing_period_start, billing_period_end,
+            amount_subtotal, tax_rate, tax_amount, total_amount, discount_amount, final_amount,
+            payment_received, payment_due, tax_type, cgst_amount, sgst_amount, igst_amount,
+            is_rcm_applicable, status, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'draft', NULL)`,
+          [
+            client.id,
+            invoiceNumber,
+            invoiceDate,
+            dueDate,
+            billingStart,
+            billingEnd,
+            amounts.amount_subtotal,
+            amounts.tax_rate,
+            amounts.tax_amount,
+            amounts.total_amount,
+            amounts.discount_amount,
+            amounts.final_amount,
+            amounts.final_amount,
+            amounts.tax_type,
+            amounts.cgst_amount,
+            amounts.sgst_amount,
+            amounts.igst_amount,
+            amounts.is_rcm_applicable,
+          ]
+        );
+
+        await recordFinancialAudit(tx, {
+          entityType: 'invoice',
+          entityId: ins.insertId,
+          eventType: 'monthly_auto_invoice_created',
+          amount: amounts.final_amount,
+          payload: {
+            invoice_number: invoiceNumber,
+            billing_period_start: billingStart,
+            billing_period_end: billingEnd,
+            tax_type: amounts.tax_type,
+            tax_rate: amounts.tax_rate,
+          },
+          actorId: null,
+        });
+
+        return 'created';
+      });
+
+      if (outcome === 'created') createdCount++;
+      else skippedCount++;
+    } catch (err) {
+      logger.error(`[CRON] Error creating invoice for client ${clientId}:`, err);
+      errorCount++;
+    }
+  }
+
+  logger.info(`[CRON] Invoice generation completed: ${createdCount} created, ${skippedCount} skipped, ${errorCount} errors.`);
+  return { created: createdCount, skipped: skippedCount, errors: errorCount, billingStart, billingEnd };
+}
 
 async function alertAdmin(subject, text) {
   try {
@@ -21,71 +172,7 @@ const startScheduledJobs = () => {
     runForEachActiveTenant('monthly_auto_invoice', async () => {
       logger.info('[CRON] Running monthly auto-invoice generation...');
       try {
-        const clientsResult = await query('SELECT * FROM clients WHERE is_active = 1');
-        const activeClients = clientsResult.rows;
-
-        if (activeClients.length === 0) {
-          logger.info('[CRON] No active clients found.');
-          return;
-        }
-
-        const today = new Date();
-        const billingMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
-        const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1);
-        const nextMonthEnd = new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0);
-
-        let createdCount = 0;
-        let skippedCount = 0;
-        let errorCount = 0;
-
-        for (const client of activeClients) {
-          try {
-            const checkExists = await query(
-              'SELECT id FROM invoices WHERE client_id = ? AND billing_period_start >= ?',
-              [client.id, billingMonth]
-            );
-
-            if (checkExists.rows.length > 0) {
-              skippedCount++;
-              continue;
-            }
-
-            const baseAmount = parseFloat(client.monthly_rate) || 0;
-            const taxRate = 18;
-            const taxAmount = (baseAmount * taxRate) / 100;
-            const finalAmount = baseAmount + taxAmount;
-
-            const invoiceNumber = `INV-${today.getFullYear().toString().slice(-2)}${String(today.getMonth() + 1).padStart(2, '0')}-${String(Math.floor(Math.random() * 9000) + 1000)}`;
-
-            await query(
-              `INSERT INTO invoices
-               (client_id, invoice_number, invoice_date, due_date, billing_period_start, billing_period_end,
-                amount_subtotal, tax_rate, tax_amount, final_amount, payment_due, status, created_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                client.id,
-                invoiceNumber,
-                today.toISOString().split('T')[0],
-                new Date(today.getTime() + 15 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-                nextMonth.toISOString().split('T')[0],
-                nextMonthEnd.toISOString().split('T')[0],
-                baseAmount,
-                taxRate,
-                taxAmount,
-                finalAmount,
-                finalAmount,
-                'draft',
-                null,
-              ]
-            );
-            createdCount++;
-          } catch (err) {
-            logger.error(`[CRON] Error creating invoice for client ${client.id}:`, err);
-            errorCount++;
-          }
-        }
-
-        logger.info(`[CRON] Invoice generation completed: ${createdCount} created, ${skippedCount} skipped, ${errorCount} errors.`);
+        await runMonthlyAutoInvoices(new Date());
       } catch (error) {
         logger.error('[CRON] Failed to run monthly invoice generation:', error);
         await alertAdmin(
@@ -270,4 +357,4 @@ const startScheduledJobs = () => {
   logger.info('Scheduled jobs initialized');
 };
 
-module.exports = { startScheduledJobs };
+module.exports = { startScheduledJobs, runMonthlyAutoInvoices, getNextMonthBillingPeriod };

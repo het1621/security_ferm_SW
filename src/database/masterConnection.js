@@ -72,58 +72,98 @@ async function initMasterPool() {
   return masterPool;
 }
 
+const REQUIRED_MASTER_TABLES = [
+  'companies',
+  'company_domains',
+  'platform_admins',
+  'subscriptions',
+  'billing_events',
+  'tenant_migrations',
+  'onboarding_tokens',
+  'tenant_user_directory',
+];
+
+async function getMasterSchemaState(dbName) {
+  const [tblRows] = await masterPool.query(
+    `SELECT table_name AS tbl
+     FROM information_schema.tables
+     WHERE table_schema = ? AND table_name IN (?)`,
+    [dbName, REQUIRED_MASTER_TABLES]
+  );
+  const existing = new Set(tblRows.map((r) => String(r.tbl || r.TABLE_NAME || '').toLowerCase()));
+  const hasAllTables = REQUIRED_MASTER_TABLES.every((t) => existing.has(t));
+  if (!hasAllTables) {
+    return { hasCompanies: existing.has('companies'), isCurrent: false, needsStatusEnumUpgrade: existing.has('companies') };
+  }
+
+  const [colRows] = await masterPool.query(
+    `SELECT COLUMN_TYPE AS colType
+     FROM information_schema.columns
+     WHERE table_schema = ? AND table_name = 'companies' AND column_name = 'status'`,
+    [dbName]
+  );
+  const colType = String(colRows[0]?.colType || '');
+  const needsStatusEnumUpgrade = Boolean(colType && !colType.includes("'pending_verification'"));
+  return {
+    hasCompanies: true,
+    isCurrent: !needsStatusEnumUpgrade,
+    needsStatusEnumUpgrade,
+  };
+}
+
+function getMasterDdlConfig(runtimeCfg) {
+  // Prefer dedicated provisioner credentials for DDL so MASTER_DB_USER can remain DML-only.
+  if (process.env.PROVISIONER_DB_USER) {
+    return {
+      host: process.env.PROVISIONER_DB_HOST || runtimeCfg.host,
+      port: parseInt(process.env.PROVISIONER_DB_PORT || String(runtimeCfg.port), 10),
+      user: process.env.PROVISIONER_DB_USER,
+      password:
+        process.env.PROVISIONER_DB_PASSWORD !== undefined
+          ? process.env.PROVISIONER_DB_PASSWORD
+          : '',
+      database: runtimeCfg.database,
+      charset: 'utf8mb4',
+      timezone: '+05:30',
+      multipleStatements: true,
+    };
+  }
+  return {
+    ...runtimeCfg,
+    multipleStatements: true,
+  };
+}
+
 async function initMasterDB() {
   await initMasterPool();
   const cfg = getMasterPoolConfig();
+  const state = await getMasterSchemaState(cfg.database);
 
-  const [rows] = await masterPool.query(
-    "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = ? AND table_name = 'companies'",
-    [cfg.database]
-  );
-  const exists = Number(rows[0]?.cnt || 0) > 0;
+  // Skip DDL completely when the schema is already current so DML-only MASTER_DB_USER works at runtime.
+  if (state.isCurrent) {
+    return masterPool;
+  }
 
-  if (!exists) {
-    logger.info(`Initializing master schema in ${cfg.database}...`);
-    const schemaPath = path.join(__dirname, 'masterSchema.sql');
-    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    const schemaConn = await mysql.createConnection({
-      ...cfg,
-      multipleStatements: true,
-    });
-    try {
-      await schemaConn.query(schemaSql);
-      logger.info('Master schema initialized successfully.');
-    } finally {
-      await schemaConn.end();
+  const schemaPath = path.join(__dirname, 'masterSchema.sql');
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+  const schemaConn = await mysql.createConnection(getMasterDdlConfig(cfg));
+  try {
+    if (!state.hasCompanies) {
+      logger.info(`Initializing master schema in ${cfg.database}...`);
     }
-  } else {
-    // Ensure newer control-plane tables exist on pre-existing master databases.
-    const schemaPath = path.join(__dirname, 'masterSchema.sql');
-    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    const schemaConn = await mysql.createConnection({
-      ...cfg,
-      multipleStatements: true,
-    });
-    try {
-      await schemaConn.query(schemaSql);
-      // Migrate pre-existing companies.status ENUM to include 'pending_verification'.
-      const [colRows] = await schemaConn.query(
-        `SELECT COLUMN_TYPE AS colType
-         FROM information_schema.columns
-         WHERE table_schema = ? AND table_name = 'companies' AND column_name = 'status'`,
-        [cfg.database]
+    await schemaConn.query(schemaSql);
+    if (state.needsStatusEnumUpgrade) {
+      await schemaConn.query(
+        `ALTER TABLE companies
+         MODIFY COLUMN status ENUM('provisioning', 'pending_verification', 'trial', 'active', 'past_due', 'suspended', 'deleted')
+         NOT NULL DEFAULT 'provisioning'`
       );
-      const colType = String(colRows[0]?.colType || '');
-      if (colType && !colType.includes("'pending_verification'")) {
-        await schemaConn.query(
-          `ALTER TABLE companies
-           MODIFY COLUMN status ENUM('provisioning', 'pending_verification', 'trial', 'active', 'past_due', 'suspended', 'deleted')
-           NOT NULL DEFAULT 'provisioning'`
-        );
-      }
-    } finally {
-      await schemaConn.end();
     }
+    if (!state.hasCompanies) {
+      logger.info('Master schema initialized successfully.');
+    }
+  } finally {
+    await schemaConn.end();
   }
 
   return masterPool;

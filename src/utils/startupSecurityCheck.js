@@ -8,17 +8,64 @@ const crypto = require('crypto');
  */
 
 const PLACEHOLDER_PATTERNS = [
-  /your_.*password/i,
-  /your_.*key/i,
-  /your_.*email/i,
-  /change_me/i,
-  /secret_key/i,
+  /your[-_].*password/i,
+  /your[-_].*key/i,
+  /your[-_].*secret/i,
+  /your[-_].*email/i,
+  /change[-_]?me/i,
+  /change[-_]in[-_]production/i,
+  /replace[-_]with/i,
+  /secret[-_]key/i,
   /placeholder/i,
 ];
 
+const KNOWN_EXAMPLE_SECRETS = new Set([
+  'your-secret-key-here-change-in-production',
+  'replace-with-64-hex-chars',
+  'replace-with-strong-random-password',
+  'replace-with-strong-master-password',
+  'replace-with-strong-tenant-password',
+  'replace-with-strong-provisioner-password',
+  'replace-with-one-time-random-nonce',
+]);
+
 function isPlaceholder(value) {
-  if (!value) return true;
-  return PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(value));
+  if (!value || typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (KNOWN_EXAMPLE_SECRETS.has(trimmed.toLowerCase())) return true;
+  return PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function decode32ByteKey(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  const b64 = Buffer.from(trimmed, 'base64');
+  // Ensure strict base64 decoding produces exactly 32 bytes and isn't arbitrary prose
+  if (b64.length === 32 && /^[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return b64;
+  }
+  return null;
+}
+
+function validateEncryptionKey(label, raw, errors) {
+  if (!raw || isPlaceholder(raw)) {
+    errors.push(`${label} is missing or uses an insecure placeholder in production`);
+    return false;
+  }
+  const decoded = decode32ByteKey(raw);
+  if (!decoded) {
+    errors.push(`${label} must decode to exactly 32 bytes (64 hex characters or base64) in production`);
+    return false;
+  }
+  if (new Set(decoded).size < 8) {
+    errors.push(`${label} has insufficient entropy (appears trivial or repeating) in production`);
+    return false;
+  }
+  return true;
 }
 
 function runStartupSecurityCheck() {
@@ -33,7 +80,7 @@ function runStartupSecurityCheck() {
   }
 
   // JWT_SECRET
-  let jwtSecret = process.env.JWT_SECRET;
+  const jwtSecret = process.env.JWT_SECRET;
   if (!jwtSecret || jwtSecret.trim() === '') {
     if (isProduction) {
       errors.push('JWT_SECRET is not set — required in production to issue and verify persistent tokens');
@@ -48,8 +95,14 @@ function runStartupSecurityCheck() {
     } else {
       warnings.push('JWT_SECRET looks like a placeholder — consider generating a strong random secret (32+ characters)');
     }
-  } else if (jwtSecret.length < 32) {
-    warnings.push(`JWT_SECRET is shorter than recommended (${jwtSecret.length} chars) — minimum 32 characters suggested`);
+  } else if (jwtSecret.trim().length < 32) {
+    if (isProduction) {
+      errors.push(`JWT_SECRET is too short (${jwtSecret.trim().length} chars) — minimum 32 characters required in production`);
+    } else {
+      warnings.push(`JWT_SECRET is shorter than recommended (${jwtSecret.trim().length} chars) — minimum 32 characters suggested`);
+    }
+  } else if (isProduction && new Set(jwtSecret.trim()).size < 8) {
+    errors.push('JWT_SECRET has insufficient entropy (appears trivial or repeating) in production');
   }
 
   // NODE_ENV
@@ -90,6 +143,8 @@ function runStartupSecurityCheck() {
     } else {
       warnings.push('DB_PASSWORD is empty — set a strong database password in .env');
     }
+  } else if (isProduction && isPlaceholder(process.env.DB_PASSWORD)) {
+    errors.push('DB_PASSWORD is using a placeholder value in production');
   }
   if (isProduction && !process.env.ALLOWED_ORIGINS && !process.env.FRONTEND_URL) {
     errors.push('ALLOWED_ORIGINS (or FRONTEND_URL) must be set explicitly in production');
@@ -138,6 +193,8 @@ function runStartupSecurityCheck() {
         } else {
           warnings.push(`${label} password is empty — set a strong database password in .env`);
         }
+      } else if (isProduction && isPlaceholder(pass)) {
+        errors.push(`${label} password is using a placeholder value in production`);
       }
     };
 
@@ -157,14 +214,30 @@ function runStartupSecurityCheck() {
     }
   }
 
-  // Field & backup encryption keys (mandatory in production)
+  // Field & backup encryption keys (mandatory & format-validated in production)
   if (isProduction) {
-    if (!process.env.DATA_ENCRYPTION_KEY && !process.env.DATA_ENCRYPTION_KEYS_JSON) {
-      errors.push('DATA_ENCRYPTION_KEY (or DATA_ENCRYPTION_KEYS_JSON) is required in production for PII encryption');
+    if (process.env.DATA_ENCRYPTION_KEYS_JSON) {
+      try {
+        const ring = JSON.parse(process.env.DATA_ENCRYPTION_KEYS_JSON);
+        const entries = Object.entries(ring || {});
+        if (entries.length === 0) {
+          errors.push('DATA_ENCRYPTION_KEYS_JSON must contain at least one versioned 32-byte key in production');
+        } else {
+          for (const [ver, val] of entries) {
+            validateEncryptionKey(`DATA_ENCRYPTION_KEYS_JSON[${ver}]`, val, errors);
+          }
+        }
+      } catch {
+        errors.push('DATA_ENCRYPTION_KEYS_JSON must be valid JSON in production');
+      }
+    } else {
+      validateEncryptionKey('DATA_ENCRYPTION_KEY', process.env.DATA_ENCRYPTION_KEY, errors);
     }
-    if (!process.env.BACKUP_ENCRYPTION_KEY) {
-      errors.push('BACKUP_ENCRYPTION_KEY is required in production for encrypted database backups');
+
+    if (process.env.BLIND_INDEX_KEY) {
+      validateEncryptionKey('BLIND_INDEX_KEY', process.env.BLIND_INDEX_KEY, errors);
     }
+    validateEncryptionKey('BACKUP_ENCRYPTION_KEY', process.env.BACKUP_ENCRYPTION_KEY, errors);
   } else {
     if (!process.env.DATA_ENCRYPTION_KEY && !process.env.DATA_ENCRYPTION_KEYS_JSON) {
       warnings.push('DATA_ENCRYPTION_KEY is not set — field-level encryption for Aadhaar/PAN/bank numbers will fail when invoked');
@@ -176,7 +249,7 @@ function runStartupSecurityCheck() {
 
   // SMTP credentials
   const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASSWORD;
+  const smtpPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS;
   if (smtpUser && isPlaceholder(smtpUser)) {
     warnings.push('SMTP_USER appears to be a placeholder — email sending will fail');
   }
@@ -206,4 +279,4 @@ function runStartupSecurityCheck() {
   return true;
 }
 
-module.exports = { runStartupSecurityCheck };
+module.exports = { runStartupSecurityCheck, isPlaceholder, decode32ByteKey };

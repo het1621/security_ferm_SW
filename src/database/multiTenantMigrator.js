@@ -5,14 +5,15 @@ const logger = require('../utils/logger');
 const { initMasterDB, masterQuery, closeMasterPool } = require('./masterConnection');
 const { runMigrations } = require('./migrationRunner');
 const { assertValidDbName } = require('../tenancy/tenantContext');
-const { getOrCreateTenantPool, closeAllPools } = require('../tenancy/tenantPoolManager');
+const { closeAllPools } = require('../tenancy/tenantPoolManager');
 
 /**
- * Returns privileged provisioning credentials strictly for CREATE DATABASE / initial schema DDL.
- * Never falls back to TENANT_DB_USER so runtime tenant accounts remain least-privilege.
+ * Returns privileged provisioning credentials strictly for CREATE DATABASE,
+ * initial schema initialization, and DDL migrations.
+ * Never falls back to TENANT_DB_USER so runtime tenant accounts remain DML-only.
  */
-function getProvisionerDbCredentials() {
-  return {
+function getProvisionerDbCredentials(dbName = null) {
+  const cfg = {
     host: process.env.PROVISIONER_DB_HOST || process.env.DB_HOST || '127.0.0.1',
     port: parseInt(process.env.PROVISIONER_DB_PORT || process.env.DB_PORT || '3306', 10),
     user: process.env.PROVISIONER_DB_USER || process.env.DB_USER,
@@ -20,14 +21,30 @@ function getProvisionerDbCredentials() {
       process.env.PROVISIONER_DB_PASSWORD !== undefined
         ? process.env.PROVISIONER_DB_PASSWORD
         : (process.env.DB_PASSWORD || ''),
-    multipleStatements: true,
     charset: 'utf8mb4',
     timezone: '+05:30',
   };
+  if (dbName) {
+    cfg.database = assertValidDbName(dbName);
+  }
+  return cfg;
 }
 
-async function recordTenantMigrationsFromDb(companyId, tenantPool) {
-  const [rows] = await tenantPool.query(
+function createProvisionerPool(dbName) {
+  const cfg = getProvisionerDbCredentials(dbName);
+  return mysql.createPool({
+    ...cfg,
+    waitForConnections: true,
+    connectionLimit: 2,
+    queueLimit: 0,
+    connectTimeout: 10000,
+    multipleStatements: false,
+    dateStrings: true,
+  });
+}
+
+async function recordTenantMigrationsFromDb(companyId, migrationPool) {
+  const [rows] = await migrationPool.query(
     'SELECT filename, checksum, status, applied_at FROM schema_migrations ORDER BY filename ASC'
   );
   for (const row of rows) {
@@ -49,13 +66,8 @@ async function ensureTenantSchema(company) {
   const cfg = getProvisionerDbCredentials();
 
   const schemaConn = await mysql.createConnection({
-    host: cfg.host,
-    port: cfg.port,
-    user: cfg.user,
-    password: cfg.password,
+    ...cfg,
     multipleStatements: true,
-    charset: 'utf8mb4',
-    timezone: '+05:30',
   });
   try {
     await schemaConn.query(
@@ -84,9 +96,11 @@ async function migrateTenant(company, { ensureBaseSchema = false } = {}) {
     await ensureTenantSchema(company);
   }
 
-  const tenantPool = await getOrCreateTenantPool(company);
+  // Always execute schema migrations via the dedicated provisioner account,
+  // never the DML-only TENANT_DB_USER runtime pool.
+  const provisionerPool = createProvisionerPool(safeDb);
   const queryFn = async (sql, params = []) => {
-    const [rows] = await tenantPool.query(sql, params);
+    const [rows] = await provisionerPool.query(sql, params);
     if (Array.isArray(rows)) {
       return { rows, rowCount: rows.length, insertId: 0 };
     }
@@ -94,8 +108,8 @@ async function migrateTenant(company, { ensureBaseSchema = false } = {}) {
   };
 
   try {
-    const result = await runMigrations(tenantPool, queryFn);
-    await recordTenantMigrationsFromDb(company.id, tenantPool);
+    const result = await runMigrations(provisionerPool, queryFn);
+    await recordTenantMigrationsFromDb(company.id, provisionerPool);
     return { company_id: company.id, db_name: safeDb, status: 'ok', ...result };
   } catch (err) {
     try {
@@ -107,6 +121,8 @@ async function migrateTenant(company, { ensureBaseSchema = false } = {}) {
       );
     } catch (_) {}
     throw err;
+  } finally {
+    await provisionerPool.end().catch(() => {});
   }
 }
 
@@ -166,6 +182,7 @@ if (require.main === module) {
 
 module.exports = {
   getProvisionerDbCredentials,
+  createProvisionerPool,
   ensureTenantSchema,
   migrateTenant,
   provisionTenantDatabase,
