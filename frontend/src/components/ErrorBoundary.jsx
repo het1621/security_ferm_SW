@@ -29,7 +29,7 @@ class ErrorBoundary extends React.Component {
           'Authorization': localStorage.getItem('token') ? `Bearer ${localStorage.getItem('token')}` : undefined
         }
       }).catch(() => {});
-    } catch (e) {
+    } catch {
       // ignore
     }
   }

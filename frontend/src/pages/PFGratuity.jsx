@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Shield, Users, Banknote, TrendingUp, Award, Plus, Zap, Eye, X } from 'lucide-react';
+import { Shield, TrendingUp, Award, Plus, Zap, Eye, X } from 'lucide-react';
 import api from '../services/api';
 import TableSkeleton from '../components/TableSkeleton';
 
@@ -71,7 +71,7 @@ export default function PFGratuity() {
     return isNaN(n) ? '₹0' : `₹${n.toLocaleString('en-IN')}`;
   };
 
-  // ─── PF Actions ────────────────────────────────────────────────────────────
+  // PF Actions
 
   const handleCreatePf = async (e) => {
     e.preventDefault();
@@ -117,7 +117,7 @@ export default function PFGratuity() {
     } finally { setIsLoadingDetail(false); }
   };
 
-  // ─── Gratuity Actions ─────────────────────────────────────────────────────
+  // Gratuity Actions
 
   const handleBatchAccrue = () => {
     setBatchResult(null);

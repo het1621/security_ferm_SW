@@ -1,32 +1,6 @@
-import { useState, useEffect } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { 
-  LayoutDashboard, 
-  Users, 
-  UserSquare2, 
-  CalendarCheck, 
-  FileText, 
-  Banknote, 
-  Receipt,
-  PieChart,
-  Settings,
-  Archive,
-  Wallet,
-  BookOpen,
-  BarChart3,
-  Landmark,
-  RefreshCw,
-  Layers,
-  ClipboardCheck,
-  Calculator,
-  Shield,
-  Zap,
-  Activity,
-  HelpCircle,
-  X,
-  Target
-} from 'lucide-react';
+import { LayoutDashboard, Users, UserSquare2, FileText, Banknote, Receipt, PieChart, Settings, Archive, Wallet, BookOpen, BarChart3, Landmark, Calculator, Shield, Zap, Activity, HelpCircle, X, Target } from 'lucide-react';
 import classNames from 'classnames';
 
 const navItems = [
@@ -63,12 +37,7 @@ export default function Sidebar({ mobileMenuOpen, setMobileMenuOpen }) {
 
   const filteredNav = navItems.filter(item => item.name === 'divider' || item.roles.includes(user?.role));
 
-  const [appVersion, setAppVersion] = useState('');
-  useEffect(() => {
-    if (window.electronAPI?.getAppVersion) {
-      window.electronAPI.getAppVersion().then(v => setAppVersion(v));
-    }
-  }, []);
+  const appVersion = '';
 
   return (
     <>

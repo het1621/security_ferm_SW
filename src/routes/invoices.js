@@ -2,98 +2,26 @@ const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
 const Decimal = require('decimal.js');
-const { query } = require('../database/connection');
+const { query, withTransaction } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validators');
 const { sendEmail } = require('../utils/email');
 const { generateInvoicePDF } = require('../utils/pdfGenerator');
 const { saveStatement } = require('../utils/statementSaver');
 const { logError } = require('../utils/errorLogger');
+const {
+  calculateInvoiceAmounts,
+  calculateTaxAndTotals,
+  resolveTaxConfig,
+} = require('../services/invoicing/invoiceCalculator');
+const {
+  generateInvoiceNumberAtomic,
+  recordFinancialAudit,
+  addDaysIso,
+} = require('../services/invoicing/invoiceService');
 
 router.use(authMiddleware);
 router.use(requirePermission('manage_invoices'));
-
-async function generateInvoiceNumber(dateString = null) {
-  const targetDate = dateString ? new Date(dateString) : new Date();
-  const year = targetDate.getFullYear();
-  const month = targetDate.getMonth() + 1;
-  const shortYear = year.toString().slice(-2);
-  const padMonth = String(month).padStart(2, '0');
-  const prefix = `INV-${shortYear}${padMonth}-`;
-  
-  // Financial year starts on April 1st.
-  const fyStartYear = month < 4 ? year - 1 : year;
-  const fyStartDate = `${fyStartYear}-04-01`;
-  const fyEndDate = `${fyStartYear + 1}-04-01`;
-
-  const result = await query(
-    `SELECT invoice_number FROM invoices 
-     WHERE invoice_number LIKE 'INV-%' 
-       AND invoice_date >= $1 
-       AND invoice_date < $2
-     ORDER BY id DESC LIMIT 1`,
-    [fyStartDate, fyEndDate]
-  );
-
-  let sequence = 1; 
-  if (result.rows.length > 0) {
-    const lastInvoice = result.rows[0].invoice_number;
-    const parts = lastInvoice.split('-');
-    if (parts.length >= 3) {
-      const lastSeq = parseInt(parts[parts.length - 1], 10);
-      if (!isNaN(lastSeq)) {
-        sequence = lastSeq + 1;
-      }
-    }
-  }
-
-  const paddedSequence = sequence.toString().padStart(4, '0');
-  
-  return `${prefix}${paddedSequence}`;
-}
-
-function calculateInvoiceAmounts(monthly_rate, billing_period_start, billing_period_end, tax_type = 'none', discount_amount = 0, is_rcm_applicable = false) {
-  const start = new Date(billing_period_start);
-  const end = new Date(billing_period_end);
-  const daysInPeriod = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
-  // Use the actual number of days in the billing start month (28-31) instead of fixed 30
-  const daysInMonth = new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate();
-
-  const dailyRate = new Decimal(monthly_rate).dividedBy(daysInMonth);
-  const amount_subtotal = dailyRate.times(daysInPeriod).toDecimalPlaces(2);
-  
-  const discountDec = new Decimal(discount_amount || 0);
-  const taxable_amount = amount_subtotal.minus(discountDec);
-  const final_taxable = taxable_amount.greaterThan(0) ? taxable_amount : new Decimal(0);
-  
-  let cgst_amount = new Decimal(0);
-  let sgst_amount = new Decimal(0);
-  let igst_amount = new Decimal(0);
-
-  if (tax_type === 'cgst_sgst') {
-    cgst_amount = final_taxable.times(0.09).toDecimalPlaces(2);
-    sgst_amount = final_taxable.times(0.09).toDecimalPlaces(2);
-  } else if (tax_type === 'igst') {
-    igst_amount = final_taxable.times(0.18).toDecimalPlaces(2);
-  }
-
-  let total_amount = final_taxable;
-  if (!is_rcm_applicable) {
-    total_amount = total_amount.plus(cgst_amount).plus(sgst_amount).plus(igst_amount);
-  }
-  
-  const final_amount = total_amount.toDecimalPlaces(2);
-
-  return {
-    daysInPeriod,
-    amount_subtotal: parseFloat(amount_subtotal.toString()),
-    cgst_amount: parseFloat(cgst_amount.toString()),
-    sgst_amount: parseFloat(sgst_amount.toString()),
-    igst_amount: parseFloat(igst_amount.toString()),
-    total_amount: parseFloat(total_amount.toString()),
-    final_amount: parseFloat(final_amount.toString()),
-  };
-}
 
 // GET /api/invoices
 router.get('/', async (req, res) => {
@@ -103,13 +31,13 @@ router.get('/', async (req, res) => {
     let params = [];
     let pc = 1;
 
-    if (client_id) { conditions.push(`i.client_id = $${pc}`); params.push(client_id); pc++; }
-    if (status) { conditions.push(`i.status = $${pc}`); params.push(status); pc++; }
-    if (from_date) { conditions.push(`i.invoice_date >= $${pc}`); params.push(from_date); pc++; }
-    if (to_date) { conditions.push(`i.invoice_date <= $${pc}`); params.push(to_date); pc++; }
+    if (client_id) { conditions.push('i.client_id = ?'); params.push(client_id); }
+    if (status) { conditions.push('i.status = ?'); params.push(status); }
+    if (from_date) { conditions.push('i.invoice_date >= ?'); params.push(from_date); }
+    if (to_date) { conditions.push('i.invoice_date <= ?'); params.push(to_date); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT i.*, c.name as client_name, c.email as client_email, c.phone as client_phone,
@@ -118,8 +46,8 @@ router.get('/', async (req, res) => {
        JOIN clients c ON i.client_id = c.id
        ${where}
        ORDER BY i.invoice_date DESC, i.created_at DESC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(`SELECT COUNT(*) AS count FROM invoices i ${where}`, params);
@@ -145,7 +73,7 @@ router.get('/:id', async (req, res) => {
         c.contact_person, c.gst_number as client_gst
        FROM invoices i
        JOIN clients c ON i.client_id = c.id
-       WHERE i.id = $1`,
+       WHERE i.id = ?`,
       [req.params.id]
     );
     if (result.rowCount === 0) {
@@ -154,7 +82,7 @@ router.get('/:id', async (req, res) => {
 
     // Also fetch payments
     const payments = await query(
-      'SELECT * FROM payments WHERE invoice_id = $1 ORDER BY payment_date DESC',
+      'SELECT * FROM payments WHERE invoice_id = ? ORDER BY payment_date DESC',
       [req.params.id]
     );
 
@@ -168,91 +96,179 @@ router.get('/:id', async (req, res) => {
 // POST /api/invoices
 router.post('/', validate(schemas.createInvoice), async (req, res) => {
   try {
-    const { client_id, billing_period_start, billing_period_end, invoice_date, is_rcm_applicable, discount_amount, notes } = req.body;
-    // Normalize tax_type: GST_18 is treated as cgst_sgst (18% split)
-    const raw_tax_type = req.body.tax_type;
-    const tax_type = (raw_tax_type === 'GST_18') ? 'cgst_sgst' : (raw_tax_type || 'none');
-    
+    const {
+      client_id,
+      billing_period_start,
+      billing_period_end,
+      invoice_date,
+      is_rcm_applicable = false,
+      discount_amount = 0,
+      notes = null,
+      tax_type: raw_tax_type,
+      tax_rate: raw_tax_rate,
+    } = req.body;
+
     if (!client_id || !billing_period_start || !billing_period_end) {
       return res.status(400).json({ success: false, message: 'Client ID, billing period start and end are required' });
     }
 
-    // Check if an invoice already exists for this client for the exact same billing period
-    const existingInvoice = await query(
-      'SELECT id FROM invoices WHERE client_id = $1 AND billing_period_start = $2 AND billing_period_end = $3',
-      [client_id, billing_period_start, billing_period_end]
-    );
-    if (existingInvoice.rows.length > 0) {
-      return res.status(409).json({ success: false, message: 'An invoice already exists for this client for the specified billing period.' });
-    }
-
-    // Get client monthly rate
-    const clientResult = await query('SELECT * FROM clients WHERE id = $1 AND is_active = 1', [client_id]);
-    if (clientResult.rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Client not found or inactive' });
-    }
-    const client = clientResult.rows[0];
-
-    const amounts = calculateInvoiceAmounts(client.monthly_rate, billing_period_start, billing_period_end, tax_type, discount_amount, is_rcm_applicable);
     const inv_date = invoice_date || new Date().toISOString().split('T')[0];
-    const invoice_number = await generateInvoiceNumber(inv_date);
-    const due_date = new Date(new Date(inv_date).getTime() + (parseInt(process.env.INVOICE_DUE_DAYS) || 30) * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const dueDays = parseInt(process.env.INVOICE_DUE_DAYS, 10) || 30;
+    const due_date = addDaysIso(inv_date, dueDays);
 
-    const result = await query(
-      `INSERT INTO invoices (invoice_number, client_id, invoice_date, due_date, billing_period_start, billing_period_end,
-        amount_subtotal, tax_type, cgst_amount, sgst_amount, igst_amount, is_rcm_applicable, total_amount, discount_amount, final_amount, payment_due, notes, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
-      [invoice_number, client_id, inv_date, due_date, billing_period_start, billing_period_end,
-        amounts.amount_subtotal, tax_type || 'none', amounts.cgst_amount, amounts.sgst_amount, amounts.igst_amount, 
-        is_rcm_applicable ? 1 : 0, amounts.total_amount, discount_amount,
-        amounts.final_amount, amounts.final_amount, notes, req.user.userId]
-    );
+    const { createdInvoice, client, amounts } = await withTransaction(async (tx) => {
+      // Acquire the FY sequence lock first to avoid cross-row lock-order deadlocks
+      // when multiple invoices are created concurrently for the same client.
+      const invoice_number = await generateInvoiceNumberAtomic(tx, inv_date);
 
-    const createdInvoice = result.rows[0];
+      const existingInvoice = await tx.query(
+        'SELECT id FROM invoices WHERE client_id = ? AND billing_period_start = ? AND billing_period_end = ?',
+        [client_id, billing_period_start, billing_period_end]
+      );
+      if (existingInvoice.rows.length > 0) {
+        const dupErr = new Error('An invoice already exists for this client for the specified billing period.');
+        dupErr.statusCode = 409;
+        throw dupErr;
+      }
+
+      const clientResult = await tx.query('SELECT * FROM clients WHERE id = ? AND is_active = 1', [client_id]);
+      if (clientResult.rows.length === 0) {
+        const notFound = new Error('Client not found or inactive');
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+      const clientRow = clientResult.rows[0];
+
+      const taxCfg = resolveTaxConfig({ tax_type: raw_tax_type, tax_rate: raw_tax_rate });
+      const calcAmounts = calculateInvoiceAmounts(
+        clientRow.monthly_rate,
+        billing_period_start,
+        billing_period_end,
+        taxCfg.tax_type,
+        discount_amount || 0,
+        Boolean(is_rcm_applicable),
+        { tax_rate: taxCfg.tax_rate }
+      );
+
+      const result = await tx.query(
+        `INSERT INTO invoices (
+          invoice_number, client_id, invoice_date, due_date, billing_period_start, billing_period_end,
+          amount_subtotal, tax_rate, tax_amount, tax_type, cgst_amount, sgst_amount, igst_amount,
+          is_rcm_applicable, total_amount, discount_amount, final_amount, payment_due, notes, created_by
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          invoice_number,
+          client_id,
+          inv_date,
+          due_date,
+          billing_period_start,
+          billing_period_end,
+          calcAmounts.amount_subtotal,
+          calcAmounts.tax_rate,
+          calcAmounts.tax_amount,
+          calcAmounts.tax_type,
+          calcAmounts.cgst_amount,
+          calcAmounts.sgst_amount,
+          calcAmounts.igst_amount,
+          calcAmounts.is_rcm_applicable,
+          calcAmounts.total_amount,
+          calcAmounts.discount_amount,
+          calcAmounts.final_amount,
+          calcAmounts.final_amount,
+          notes || null,
+          req.user.userId,
+        ]
+      );
+
+      const createdRes = await tx.query('SELECT * FROM invoices WHERE id = ?', [result.insertId]);
+      const created = createdRes.rows[0];
+
+      await recordFinancialAudit(tx, {
+        entityType: 'invoice',
+        entityId: created.id,
+        eventType: 'invoice_created',
+        amount: calcAmounts.final_amount,
+        payload: {
+          invoice_number,
+          client_id,
+          billing_period_start,
+          billing_period_end,
+          tax_type: calcAmounts.tax_type,
+          tax_rate: calcAmounts.tax_rate,
+          tax_amount: calcAmounts.tax_amount,
+          final_amount: calcAmounts.final_amount,
+        },
+        actorId: req.user.userId,
+      });
+
+      return { createdInvoice: created, client: clientRow, amounts: calcAmounts };
+    });
 
     // Auto-save Invoice statement
     saveStatement({
       domain: 'invoice',
-      statement_number: invoice_number,
+      statement_number: createdInvoice.invoice_number,
       title: `Invoice for ${client.name} - ${billing_period_start} to ${billing_period_end}`,
       reference_id: createdInvoice.id,
       reference_type: 'invoice',
-      statement_data: { ...createdInvoice, client_name: client.name, client_address: client.address, client_city: client.city, client_state: client.state, client_gst: client.gst_number, client_phone: client.phone, client_email: client.email },
+      statement_data: {
+        ...createdInvoice,
+        client_name: client.name,
+        client_address: client.address,
+        client_city: client.city,
+        client_state: client.state,
+        client_gst: client.gst_number,
+        client_phone: client.phone,
+        client_email: client.email,
+      },
       total_amount: amounts.final_amount,
-      tax_amount: amounts.cgst_amount + amounts.sgst_amount + amounts.igst_amount,
+      tax_amount: amounts.tax_amount,
       period_from: billing_period_start,
       period_to: billing_period_end,
       party_name: client.name,
       party_id: client.id,
-      generated_by: req.user.userId
+      generated_by: req.user.userId,
     });
 
     // Auto-save GST entry if tax is applied
-    if (tax_type === 'cgst_sgst' || tax_type === 'igst') {
+    if (amounts.tax_type === 'cgst_sgst' || amounts.tax_type === 'igst') {
       saveStatement({
         domain: 'gst',
-        statement_number: `GST-${invoice_number}`,
-        title: `GST Entry: ${client.name} - ${invoice_number}`,
+        statement_number: `GST-${createdInvoice.invoice_number}`,
+        title: `GST Entry: ${client.name} - ${createdInvoice.invoice_number}`,
         reference_id: createdInvoice.id,
         reference_type: 'invoice',
         statement_data: {
-          invoice_number, client_name: client.name, client_gst: client.gst_number,
-          taxable_value: amounts.amount_subtotal, tax_type,
-          cgst: amounts.cgst_amount, sgst: amounts.sgst_amount, igst: amounts.igst_amount,
-          total: amounts.final_amount, is_rcm: is_rcm_applicable
+          invoice_number: createdInvoice.invoice_number,
+          client_name: client.name,
+          client_gst: client.gst_number,
+          taxable_value: amounts.taxable_amount,
+          tax_type: amounts.tax_type,
+          tax_rate: amounts.tax_rate,
+          cgst: amounts.cgst_amount,
+          sgst: amounts.sgst_amount,
+          igst: amounts.igst_amount,
+          total: amounts.final_amount,
+          is_rcm: Boolean(amounts.is_rcm_applicable),
         },
         total_amount: amounts.final_amount,
-        tax_amount: amounts.cgst_amount + amounts.sgst_amount + amounts.igst_amount,
+        tax_amount: amounts.tax_amount,
         period_from: billing_period_start,
         period_to: billing_period_end,
         party_name: client.name,
         party_id: client.id,
-        generated_by: req.user.userId
+        generated_by: req.user.userId,
       });
     }
 
     res.status(201).json({ success: true, data: createdInvoice, message: 'Invoice created successfully' });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'Duplicate invoice number or billing period conflict' });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     logger.error('Create invoice error:', error);
     res.status(500).json({ success: false, message: 'Failed to create invoice' });
@@ -264,91 +280,215 @@ router.post('/', validate(schemas.createInvoice), async (req, res) => {
 router.post('/:id/payment', validate(schemas.recordPayment), async (req, res) => {
   try {
     // Support 'amount' as alias for 'amount_paid', 'reference_number' as alias for 'transaction_reference'
-    const amount_paid = req.body.amount_paid || req.body.amount;
-    const transaction_reference = req.body.transaction_reference || req.body.reference_number;
-    const { tds_deducted = 0, payment_date, payment_method, notes } = req.body;
-    if (!amount_paid || !payment_method) {
+    const rawAmountPaid = req.body.amount_paid !== undefined ? req.body.amount_paid : req.body.amount;
+    const transaction_reference = req.body.transaction_reference || req.body.reference_number || null;
+    const { tds_deducted = 0, payment_date, payment_method, notes = null } = req.body;
+    const rawIdempotencyKey = req.get('Idempotency-Key') || req.body.idempotency_key || null;
+    const idempotencyKey = typeof rawIdempotencyKey === 'string' && rawIdempotencyKey.trim()
+      ? rawIdempotencyKey.trim()
+      : null;
+
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      return res.status(400).json({ success: false, message: 'Idempotency-Key must be 128 characters or fewer' });
+    }
+    if (rawAmountPaid === undefined || rawAmountPaid === null || !payment_method) {
       return res.status(400).json({ success: false, message: 'Amount and payment method are required' });
     }
 
-    const invoiceResult = await query('SELECT * FROM invoices WHERE id = $1', [req.params.id]);
-    if (invoiceResult.rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
-    }
-    const invoice = invoiceResult.rows[0];
-    const total_credit = parseFloat(amount_paid) + parseFloat(tds_deducted);
-    const remaining = parseFloat(invoice.final_amount) - parseFloat(invoice.payment_received || 0) - parseFloat(invoice.tds_deducted || 0);
-
-    if (total_credit > remaining + 0.01) {
-      return res.status(400).json({ success: false, message: `Amount + TDS exceeds remaining balance of ₹${remaining.toFixed(2)}` });
+    const amountPaidDec = new Decimal(rawAmountPaid || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const tdsDec = new Decimal(tds_deducted || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    if (amountPaidDec.lessThanOrEqualTo(0) || tdsDec.lessThan(0)) {
+      return res.status(400).json({ success: false, message: 'Payment amount must be positive and TDS cannot be negative' });
     }
 
-    // Record payment
-    await query(
-      'INSERT INTO payments (invoice_id, payment_date, amount_paid, tds_deducted, payment_method, transaction_reference, notes, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-      [req.params.id, payment_date || new Date().toISOString().split('T')[0], amount_paid, tds_deducted, payment_method, transaction_reference, notes, req.user.userId]
-    );
-
-    // Update invoice
-    const newReceived = parseFloat(invoice.payment_received || 0) + parseFloat(amount_paid);
-    const newTds = parseFloat(invoice.tds_deducted || 0) + parseFloat(tds_deducted);
-    const newDue = parseFloat(invoice.final_amount) - newReceived - newTds;
-    const newStatus = newDue <= 0.01 ? 'paid' : 'partially_paid';
-
-    await query(
-      'UPDATE invoices SET payment_received=$1, tds_deducted=$2, payment_due=$3, status=$4, updated_at=CURRENT_TIMESTAMP WHERE id=$5',
-      [newReceived.toFixed(2), newTds.toFixed(2), Math.max(0, newDue).toFixed(2), newStatus, req.params.id]
-    );
-
-    const updatedInvoice = await query('SELECT i.*, c.name as client_name, c.gst_number as client_gst FROM invoices i JOIN clients c ON i.client_id = c.id WHERE i.id = $1', [req.params.id]);
-    const updatedInv = updatedInvoice.rows[0];
-
-    // Auto-save Payment Receipt statement
     const payDate = payment_date || new Date().toISOString().split('T')[0];
+
+    let txOutcome;
+    try {
+      txOutcome = await withTransaction(async (tx) => {
+        // Lock the invoice row FIRST so concurrent payment requests (including
+        // duplicate Idempotency-Key calls) serialize without PK gap-lock deadlocks.
+        const invoiceResult = await tx.query('SELECT * FROM invoices WHERE id = ? FOR UPDATE', [req.params.id]);
+        if (invoiceResult.rows.length === 0) {
+          const notFound = new Error('Invoice not found');
+          notFound.statusCode = 404;
+          throw notFound;
+        }
+        const invoice = invoiceResult.rows[0];
+
+        if (idempotencyKey) {
+          const existingKey = await tx.query(
+            'SELECT invoice_id, response_json FROM payment_idempotency_keys WHERE idempotency_key = ? FOR UPDATE',
+            [idempotencyKey]
+          );
+          if (existingKey.rows.length > 0) {
+            if (Number(existingKey.rows[0].invoice_id) !== Number(invoice.id)) {
+              const conflict = new Error('Idempotency-Key has already been used for a different invoice');
+              conflict.statusCode = 409;
+              throw conflict;
+            }
+            return { replay: true, body: JSON.parse(existingKey.rows[0].response_json) };
+          }
+        }
+
+        if (invoice.status === 'cancelled') {
+          const badReq = new Error('Cannot record payment on a cancelled invoice');
+          badReq.statusCode = 400;
+          throw badReq;
+        }
+
+        const finalAmountDec = new Decimal(invoice.final_amount || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const currentReceivedDec = new Decimal(invoice.payment_received || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const currentTdsDec = new Decimal(invoice.tds_deducted || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const remainingDec = finalAmountDec.minus(currentReceivedDec).minus(currentTdsDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const totalCreditDec = amountPaidDec.plus(tdsDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+        if (totalCreditDec.greaterThan(remainingDec.plus(0.01))) {
+          const overpayErr = new Error(`Amount + TDS exceeds remaining balance of ₹${remainingDec.toFixed(2)}`);
+          overpayErr.statusCode = 400;
+          throw overpayErr;
+        }
+
+        const paymentInsert = await tx.query(
+          'INSERT INTO payments (invoice_id, payment_date, amount_paid, tds_deducted, payment_method, transaction_reference, notes, created_by) VALUES (?,?,?,?,?,?,?,?)',
+          [
+            req.params.id,
+            payDate,
+            amountPaidDec.toFixed(2),
+            tdsDec.toFixed(2),
+            payment_method,
+            transaction_reference,
+            notes || null,
+            req.user.userId,
+          ]
+        );
+
+        const newReceivedDec = currentReceivedDec.plus(amountPaidDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const newTdsDec = currentTdsDec.plus(tdsDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const rawNewDueDec = finalAmountDec.minus(newReceivedDec).minus(newTdsDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const clampedDueDec = rawNewDueDec.greaterThan(0) ? rawNewDueDec : new Decimal(0);
+        const newStatus = clampedDueDec.lessThanOrEqualTo(0.01) ? 'paid' : 'partially_paid';
+
+        await tx.query(
+          'UPDATE invoices SET payment_received=?, tds_deducted=?, payment_due=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+          [newReceivedDec.toFixed(2), newTdsDec.toFixed(2), clampedDueDec.toFixed(2), newStatus, req.params.id]
+        );
+
+        const updatedInvoice = await tx.query(
+          'SELECT i.*, c.name as client_name, c.gst_number as client_gst FROM invoices i JOIN clients c ON i.client_id = c.id WHERE i.id = ?',
+          [req.params.id]
+        );
+        const updatedInv = updatedInvoice.rows[0];
+
+        await recordFinancialAudit(tx, {
+          entityType: 'invoice',
+          entityId: updatedInv.id,
+          eventType: 'payment_recorded',
+          amount: amountPaidDec.toFixed(2),
+          payload: {
+            payment_id: paymentInsert.insertId,
+            amount_paid: parseFloat(amountPaidDec.toFixed(2)),
+            tds_deducted: parseFloat(tdsDec.toFixed(2)),
+            payment_method,
+            transaction_reference,
+            payment_date: payDate,
+            idempotency_key: idempotencyKey,
+            new_status: newStatus,
+            payment_due: parseFloat(clampedDueDec.toFixed(2)),
+          },
+          actorId: req.user.userId,
+        });
+
+        const body = { success: true, data: updatedInv, message: 'Payment recorded successfully' };
+
+        if (idempotencyKey) {
+          await tx.query(
+            'INSERT INTO payment_idempotency_keys (idempotency_key, invoice_id, payment_id, response_json) VALUES (?, ?, ?, ?)',
+            [idempotencyKey, updatedInv.id, paymentInsert.insertId, JSON.stringify(body)]
+          );
+        }
+
+        return { replay: false, body, updatedInv };
+      });
+    } catch (txErr) {
+      if (txErr.code === 'ER_DUP_ENTRY' && idempotencyKey) {
+        const existingRes = await query(
+          'SELECT response_json FROM payment_idempotency_keys WHERE idempotency_key = ?',
+          [idempotencyKey]
+        );
+        if (existingRes.rows.length > 0) {
+          return res.json(JSON.parse(existingRes.rows[0].response_json));
+        }
+      }
+      throw txErr;
+    }
+
+    if (txOutcome.replay) {
+      return res.json(txOutcome.body);
+    }
+
+    const updatedInv = txOutcome.updatedInv;
+    const amountPaidNum = parseFloat(amountPaidDec.toFixed(2));
+    const tdsNum = parseFloat(tdsDec.toFixed(2));
+
+    // Auto-save Payment Receipt statement after transaction commit
     saveStatement({
       domain: 'invoice',
       statement_number: `PMT-${updatedInv.invoice_number}-${payDate}`,
-      title: `Payment Receipt: ${updatedInv.client_name} - ₹${parseFloat(amount_paid).toLocaleString()}`,
+      title: `Payment Receipt: ${updatedInv.client_name} - ₹${amountPaidNum.toLocaleString()}`,
       reference_id: updatedInv.id,
       reference_type: 'payment',
       statement_data: {
-        invoice_number: updatedInv.invoice_number, client_name: updatedInv.client_name,
-        amount_paid: parseFloat(amount_paid), tds_deducted: parseFloat(tds_deducted),
-        payment_method, transaction_reference, payment_date: payDate,
-        invoice_total: updatedInv.final_amount, total_received: updatedInv.payment_received,
-        total_tds: updatedInv.tds_deducted, remaining_due: updatedInv.payment_due,
-        status: updatedInv.status
+        invoice_number: updatedInv.invoice_number,
+        client_name: updatedInv.client_name,
+        amount_paid: amountPaidNum,
+        tds_deducted: tdsNum,
+        payment_method,
+        transaction_reference,
+        payment_date: payDate,
+        invoice_total: updatedInv.final_amount,
+        total_received: updatedInv.payment_received,
+        total_tds: updatedInv.tds_deducted,
+        remaining_due: updatedInv.payment_due,
+        status: updatedInv.status,
       },
-      total_amount: parseFloat(amount_paid),
+      total_amount: amountPaidNum,
       party_name: updatedInv.client_name,
       party_id: updatedInv.client_id,
-      generated_by: req.user.userId
+      generated_by: req.user.userId,
     });
 
     // Auto-save TDS Certificate if TDS was deducted
-    if (parseFloat(tds_deducted) > 0) {
+    if (tdsNum > 0) {
       saveStatement({
         domain: 'tds',
         statement_number: `TDS-${updatedInv.client_name.replace(/\s+/g, '_')}-${payDate}`,
-        title: `TDS Certificate: ${updatedInv.client_name} - ₹${parseFloat(tds_deducted).toLocaleString()}`,
+        title: `TDS Certificate: ${updatedInv.client_name} - ₹${tdsNum.toLocaleString()}`,
         reference_id: updatedInv.id,
         reference_type: 'payment',
         statement_data: {
-          invoice_number: updatedInv.invoice_number, client_name: updatedInv.client_name,
-          client_gst: updatedInv.client_gst, payment_amount: parseFloat(amount_paid),
-          tds_amount: parseFloat(tds_deducted), payment_method, transaction_reference,
-          payment_date: payDate
+          invoice_number: updatedInv.invoice_number,
+          client_name: updatedInv.client_name,
+          client_gst: updatedInv.client_gst,
+          payment_amount: amountPaidNum,
+          tds_amount: tdsNum,
+          payment_method,
+          transaction_reference,
+          payment_date: payDate,
         },
-        total_amount: parseFloat(amount_paid),
-        tax_amount: parseFloat(tds_deducted),
+        total_amount: amountPaidNum,
+        tax_amount: tdsNum,
         party_name: updatedInv.client_name,
         party_id: updatedInv.client_id,
-        generated_by: req.user.userId
+        generated_by: req.user.userId,
       });
     }
 
-    res.json({ success: true, data: updatedInv, message: 'Payment recorded successfully' });
+    res.json(txOutcome.body);
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     logger.error('Record payment error:', error);
     res.status(500).json({ success: false, message: 'Failed to record payment' });
@@ -358,16 +498,33 @@ router.post('/:id/payment', validate(schemas.recordPayment), async (req, res) =>
 // POST /api/invoices/calculate
 router.post('/calculate', async (req, res) => {
   try {
-    const { client_id, billing_period_start, billing_period_end, discount_amount = 0, is_rcm_applicable = false } = req.body;
-    const raw_tax_type = req.body.tax_type || 'none';
-    const tax_type = (raw_tax_type === 'GST_18') ? 'cgst_sgst' : raw_tax_type;
-    const clientResult = await query('SELECT monthly_rate FROM clients WHERE id = $1', [client_id]);
+    const {
+      client_id,
+      billing_period_start,
+      billing_period_end,
+      discount_amount = 0,
+      is_rcm_applicable = false,
+      tax_type,
+      tax_rate,
+    } = req.body;
+    const clientResult = await query('SELECT monthly_rate FROM clients WHERE id = ?', [client_id]);
     if (clientResult.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Client not found' });
     }
-    const amounts = calculateInvoiceAmounts(clientResult.rows[0].monthly_rate, billing_period_start, billing_period_end, tax_type, discount_amount, is_rcm_applicable);
+    const amounts = calculateInvoiceAmounts(
+      clientResult.rows[0].monthly_rate,
+      billing_period_start,
+      billing_period_end,
+      tax_type,
+      discount_amount || 0,
+      Boolean(is_rcm_applicable),
+      { tax_rate }
+    );
     res.json({ success: true, data: amounts });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     res.status(500).json({ success: false, message: 'Calculation failed' });
   }
@@ -376,17 +533,38 @@ router.post('/calculate', async (req, res) => {
 // DELETE /api/invoices/:id
 router.delete('/:id', async (req, res) => {
   try {
-    // Delete associated payments first to satisfy foreign key constraints
-    await query('DELETE FROM payments WHERE invoice_id = $1', [req.params.id]);
-    
-    // We do a hard delete for invoices, but ensure it exists first
-    const result = await query('DELETE FROM invoices WHERE id = $1', [req.params.id]);
-    if (result.rowCount === 0) {
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
-    }
-    
+    await withTransaction(async (tx) => {
+      const invRes = await tx.query('SELECT id, invoice_number, final_amount FROM invoices WHERE id = ? FOR UPDATE', [req.params.id]);
+      if (invRes.rows.length === 0) {
+        const notFound = new Error('Invoice not found');
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+
+      const paymentCount = await tx.query('SELECT COUNT(*) AS count FROM payments WHERE invoice_id = ?', [req.params.id]);
+      if (Number(paymentCount.rows[0].count) > 0) {
+        const conflict = new Error('Cannot delete an invoice with recorded payments. Cancel the invoice instead.');
+        conflict.statusCode = 400;
+        throw conflict;
+      }
+
+      await tx.query('DELETE FROM invoices WHERE id = ?', [req.params.id]);
+
+      await recordFinancialAudit(tx, {
+        entityType: 'invoice',
+        entityId: Number(req.params.id),
+        eventType: 'invoice_deleted',
+        amount: invRes.rows[0].final_amount,
+        payload: { invoice_number: invRes.rows[0].invoice_number },
+        actorId: req.user.userId,
+      });
+    });
+
     res.json({ success: true, message: 'Invoice deleted successfully' });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     logger.error('Delete invoice error:', error);
     res.status(500).json({ success: false, message: 'Failed to delete invoice' });
@@ -400,7 +578,7 @@ router.get('/:id/pdf', async (req, res) => {
       `SELECT i.*, c.name, c.address, c.city, c.state, c.postal_code, c.email, c.phone, c.gst_number
        FROM invoices i
        JOIN clients c ON i.client_id = c.id
-       WHERE i.id = $1`,
+       WHERE i.id = ?`,
       [req.params.id]
     );
 
@@ -446,7 +624,7 @@ router.post('/:id/email', async (req, res) => {
       `SELECT i.*, c.name as client_name, c.email as client_email
        FROM invoices i
        JOIN clients c ON i.client_id = c.id
-       WHERE i.id = $1`,
+       WHERE i.id = ?`,
       [req.params.id]
     );
 
@@ -571,72 +749,117 @@ router.post('/:id/email', async (req, res) => {
 // POST /api/invoices/event (Direct Event Invoicing)
 router.post('/event', async (req, res) => {
   try {
-    const { 
+    const {
       client_name, phone, email, address, city, state, gst_number,
       guards_count, rate_per_guard, days_worked,
-      tax_type, is_rcm_applicable, notes 
+      tax_type, tax_rate, discount_amount = 0, is_rcm_applicable = false, notes = null,
     } = req.body;
 
     if (!client_name || !guards_count || !rate_per_guard || !days_worked) {
       return res.status(400).json({ success: false, message: 'Client name, guards count, rate, and days are required' });
     }
 
-    // 1. Find or create client
-    let client_id;
-    const clientCheck = await query('SELECT id FROM clients WHERE name = $1 OR (phone = $2 AND phone IS NOT NULL AND phone != \'\')', [client_name, phone]);
-    
-    if (clientCheck.rows.length > 0) {
-      client_id = clientCheck.rows[0].id;
-    } else {
-      const newClient = await query(
-        `INSERT INTO clients (name, address, city, state, email, phone, gst_number, monthly_rate, contract_start_date) 
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_DATE) RETURNING id`,
-        [client_name, address || 'N/A', city || 'N/A', state || 'Gujarat', email, phone, gst_number, rate_per_guard * 30]
-      );
-      client_id = newClient.rows[0].id;
+    const guardsDec = new Decimal(guards_count);
+    const rateDec = new Decimal(rate_per_guard);
+    const daysDec = new Decimal(days_worked);
+    if (guardsDec.lessThanOrEqualTo(0) || rateDec.lessThanOrEqualTo(0) || daysDec.lessThanOrEqualTo(0)) {
+      return res.status(400).json({ success: false, message: 'Guards count, rate, and days must be positive numbers' });
     }
 
-    // 2. Calculate Math
-    const amount_subtotal = parseFloat((guards_count * rate_per_guard * days_worked).toFixed(2));
-    let cgst_amount = 0, sgst_amount = 0, igst_amount = 0;
-
-    if (tax_type === 'cgst_sgst') {
-      cgst_amount = parseFloat((amount_subtotal * 0.09).toFixed(2));
-      sgst_amount = parseFloat((amount_subtotal * 0.09).toFixed(2));
-    } else if (tax_type === 'igst') {
-      igst_amount = parseFloat((amount_subtotal * 0.18).toFixed(2));
-    }
-
-    let total_amount = amount_subtotal;
-    if (!is_rcm_applicable) {
-      total_amount += cgst_amount + sgst_amount + igst_amount;
-    }
-    total_amount = parseFloat(total_amount.toFixed(2));
+    const subtotalDec = guardsDec.times(rateDec).times(daysDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const totals = calculateTaxAndTotals({
+      subtotal: subtotalDec,
+      discount_amount: discount_amount || 0,
+      tax_type,
+      tax_rate,
+      is_rcm_applicable: Boolean(is_rcm_applicable),
+    });
 
     const inv_date = new Date().toISOString().split('T')[0];
-    const dueDays = parseInt(process.env.INVOICE_DUE_DAYS) || 30;
-    const due_date = new Date(Date.now() + dueDays * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const invoice_number = await generateInvoiceNumber(inv_date);
-    
-    // Create Invoice
-    const result = await query(
-      `INSERT INTO invoices (
-        invoice_number, client_id, invoice_date, due_date, 
-        billing_period_start, billing_period_end, 
-        amount_subtotal, total_amount, final_amount, payment_due,
-        tax_type, cgst_amount, sgst_amount, igst_amount, is_rcm_applicable,
-        duty_days_worked, is_ad_hoc, notes, created_by
-      ) VALUES ($1, $2, $15, $16, $15, $15, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, $13, $14)
-      RETURNING *`,
-      [
-        invoice_number, client_id, amount_subtotal, total_amount, total_amount, total_amount,
-        tax_type || 'none', cgst_amount, sgst_amount, igst_amount, is_rcm_applicable ? 1 : 0,
-        days_worked, notes, req.user.userId, inv_date, due_date
-      ]
-    );
+    const dueDays = parseInt(process.env.INVOICE_DUE_DAYS, 10) || 30;
+    const due_date = addDaysIso(inv_date, dueDays);
 
-    res.status(201).json({ success: true, message: 'Event invoice generated', data: result.rows[0] });
+    const createdInvoice = await withTransaction(async (tx) => {
+      // 1. Find or create client
+      let client_id;
+      const clientCheck = await tx.query(
+        "SELECT id FROM clients WHERE name = ? OR (phone = ? AND phone IS NOT NULL AND phone != '')",
+        [client_name, phone || null]
+      );
+
+      if (clientCheck.rows.length > 0) {
+        client_id = clientCheck.rows[0].id;
+      } else {
+        const newClient = await tx.query(
+          `INSERT INTO clients (name, address, city, state, email, phone, gst_number, monthly_rate, contract_start_date)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURDATE())`,
+          [
+            client_name,
+            address || 'N/A',
+            city || 'N/A',
+            state || 'Gujarat',
+            email || null,
+            phone || null,
+            gst_number || null,
+            rateDec.times(30).toFixed(2),
+          ]
+        );
+        client_id = newClient.insertId;
+      }
+
+      const invoice_number = await generateInvoiceNumberAtomic(tx, inv_date);
+
+      const result = await tx.query(
+        `INSERT INTO invoices (
+          invoice_number, client_id, invoice_date, due_date,
+          billing_period_start, billing_period_end,
+          amount_subtotal, discount_amount, tax_rate, tax_amount,
+          total_amount, final_amount, payment_due,
+          tax_type, cgst_amount, sgst_amount, igst_amount, is_rcm_applicable,
+          duty_days_worked, is_ad_hoc, notes, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        [
+          invoice_number, client_id, inv_date, due_date, inv_date, inv_date,
+          totals.amount_subtotal, totals.discount_amount, totals.tax_rate, totals.tax_amount,
+          totals.total_amount, totals.final_amount, totals.final_amount,
+          totals.tax_type, totals.cgst_amount, totals.sgst_amount, totals.igst_amount, totals.is_rcm_applicable,
+          Number(days_worked), notes || null, req.user.userId,
+        ]
+      );
+
+      const createdEvent = await tx.query('SELECT * FROM invoices WHERE id = ?', [result.insertId]);
+      const created = createdEvent.rows[0];
+
+      await recordFinancialAudit(tx, {
+        entityType: 'invoice',
+        entityId: created.id,
+        eventType: 'event_invoice_created',
+        amount: totals.final_amount,
+        payload: {
+          invoice_number,
+          client_id,
+          guards_count: Number(guards_count),
+          rate_per_guard: Number(rate_per_guard),
+          days_worked: Number(days_worked),
+          tax_type: totals.tax_type,
+          tax_rate: totals.tax_rate,
+          tax_amount: totals.tax_amount,
+          final_amount: totals.final_amount,
+        },
+        actorId: req.user.userId,
+      });
+
+      return created;
+    });
+
+    res.status(201).json({ success: true, message: 'Event invoice generated', data: createdInvoice });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, message: 'Duplicate invoice number conflict' });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     logger.error('Event invoice error:', error);
     res.status(500).json({ success: false, message: 'Failed to generate event invoice' });
@@ -647,67 +870,99 @@ router.post('/event', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const {
-      amount_subtotal, discount_amount, tax_type, is_rcm_applicable,
-      due_date, notes, duty_days_worked
+      amount_subtotal, discount_amount, tax_type, tax_rate, is_rcm_applicable,
+      due_date, notes, duty_days_worked,
     } = req.body;
 
-    const invoiceCheck = await query('SELECT * FROM invoices WHERE id = $1', [req.params.id]);
-    if (invoiceCheck.rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Invoice not found' });
-    }
-    const invoice = invoiceCheck.rows[0];
+    const updatedInvoice = await withTransaction(async (tx) => {
+      const invoiceCheck = await tx.query('SELECT * FROM invoices WHERE id = ? FOR UPDATE', [req.params.id]);
+      if (invoiceCheck.rows.length === 0) {
+        const notFound = new Error('Invoice not found');
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+      const invoice = invoiceCheck.rows[0];
 
-    const sub = parseFloat(amount_subtotal || invoice.amount_subtotal);
-    const disc = parseFloat(discount_amount || invoice.discount_amount || 0);
-    const taxType = tax_type || invoice.tax_type;
-    
-    let cgst_amount = 0, sgst_amount = 0, igst_amount = 0;
-    const taxable_value = Math.max(0, sub - disc);
-    
-    if (taxType === 'cgst_sgst') {
-      cgst_amount = parseFloat((taxable_value * 0.09).toFixed(2));
-      sgst_amount = parseFloat((taxable_value * 0.09).toFixed(2));
-    } else if (taxType === 'igst') {
-      igst_amount = parseFloat((taxable_value * 0.18).toFixed(2));
-    }
+      const sub = amount_subtotal !== undefined ? amount_subtotal : invoice.amount_subtotal;
+      const disc = discount_amount !== undefined ? discount_amount : (invoice.discount_amount || 0);
+      const effectiveTaxType = tax_type !== undefined ? tax_type : invoice.tax_type;
+      const effectiveTaxRate = tax_rate !== undefined ? tax_rate : invoice.tax_rate;
+      const applyRcm = is_rcm_applicable === undefined ? Boolean(invoice.is_rcm_applicable) : Boolean(is_rcm_applicable);
 
-    const applyRcm = is_rcm_applicable === undefined ? invoice.is_rcm_applicable : (is_rcm_applicable ? 1 : 0);
-    
-    let final_amount = taxable_value;
-    if (!applyRcm) {
-      final_amount += cgst_amount + sgst_amount + igst_amount;
-    }
-    final_amount = parseFloat(final_amount.toFixed(2));
-    const total_amount = parseFloat((taxable_value + cgst_amount + sgst_amount + igst_amount).toFixed(2));
-    
-    // Recalculate payment due
-    const payment_due = parseFloat((final_amount - (invoice.payment_received || 0) - (invoice.tds_deducted || 0)).toFixed(2));
-    let status = invoice.status;
-    if (payment_due <= 0 && status !== 'cancelled') {
-      status = 'paid';
-    } else if (payment_due < final_amount && payment_due > 0 && status !== 'cancelled') {
-      status = 'partially_paid';
-    }
+      const totals = calculateTaxAndTotals({
+        subtotal: sub,
+        discount_amount: disc,
+        tax_type: effectiveTaxType,
+        tax_rate: effectiveTaxRate,
+        is_rcm_applicable: applyRcm,
+      });
 
-    const result = await query(
-      `UPDATE invoices SET 
-        amount_subtotal = $1, discount_amount = $2, total_amount = $3, final_amount = $4,
-        payment_due = $5, tax_type = $6, cgst_amount = $7, sgst_amount = $8, igst_amount = $9,
-        is_rcm_applicable = $10, due_date = $11, notes = $12, duty_days_worked = $13,
-        status = $14, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $15 RETURNING *`,
-      [
-        sub, disc, total_amount, final_amount, payment_due,
-        taxType, cgst_amount, sgst_amount, igst_amount, 
-        is_rcm_applicable === undefined ? invoice.is_rcm_applicable : (is_rcm_applicable ? 1 : 0),
-        due_date || invoice.due_date, notes || invoice.notes, 
-        duty_days_worked || invoice.duty_days_worked,
-        status, req.params.id
-      ]
-    );
+      const receivedDec = new Decimal(invoice.payment_received || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const tdsDec = new Decimal(invoice.tds_deducted || 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const finalDec = new Decimal(totals.final_amount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const rawDueDec = finalDec.minus(receivedDec).minus(tdsDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const clampedDueDec = rawDueDec.greaterThan(0) ? rawDueDec : new Decimal(0);
 
-    res.json({ success: true, message: 'Invoice updated successfully', data: result.rows[0] });
+      let status = invoice.status;
+      if (status !== 'cancelled') {
+        if (clampedDueDec.lessThanOrEqualTo(0.01) && (receivedDec.plus(tdsDec).greaterThan(0) || finalDec.equals(0))) {
+          status = 'paid';
+        } else if (clampedDueDec.lessThan(finalDec) && clampedDueDec.greaterThan(0.01)) {
+          status = 'partially_paid';
+        } else if (receivedDec.plus(tdsDec).equals(0) && (status === 'paid' || status === 'partially_paid')) {
+          status = 'sent';
+        }
+      }
+
+      await tx.query(
+        `UPDATE invoices SET
+          amount_subtotal = ?, discount_amount = ?, tax_rate = ?, tax_amount = ?,
+          total_amount = ?, final_amount = ?, payment_due = ?,
+          tax_type = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
+          is_rcm_applicable = ?, due_date = ?, notes = ?, duty_days_worked = ?,
+          status = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [
+          totals.amount_subtotal, totals.discount_amount, totals.tax_rate, totals.tax_amount,
+          totals.total_amount, totals.final_amount, parseFloat(clampedDueDec.toFixed(2)),
+          totals.tax_type, totals.cgst_amount, totals.sgst_amount, totals.igst_amount,
+          totals.is_rcm_applicable,
+          due_date !== undefined ? due_date : invoice.due_date,
+          notes !== undefined ? notes : invoice.notes,
+          duty_days_worked !== undefined ? duty_days_worked : invoice.duty_days_worked,
+          status,
+          req.params.id,
+        ]
+      );
+
+      const updatedRes = await tx.query('SELECT * FROM invoices WHERE id = ?', [req.params.id]);
+      const updated = updatedRes.rows[0];
+
+      await recordFinancialAudit(tx, {
+        entityType: 'invoice',
+        entityId: updated.id,
+        eventType: 'invoice_updated',
+        amount: totals.final_amount,
+        payload: {
+          previous_final_amount: invoice.final_amount,
+          new_final_amount: totals.final_amount,
+          tax_type: totals.tax_type,
+          tax_rate: totals.tax_rate,
+          tax_amount: totals.tax_amount,
+          payment_due: parseFloat(clampedDueDec.toFixed(2)),
+          status,
+        },
+        actorId: req.user.userId,
+      });
+
+      return updated;
+    });
+
+    res.json({ success: true, message: 'Invoice updated successfully', data: updatedInvoice });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'invoices' });
     logger.error('Update invoice error:', error);
     res.status(500).json({ success: false, message: 'Failed to update invoice' });

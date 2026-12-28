@@ -35,7 +35,7 @@ export default function Employees() {
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [filterStatus, setFilterStatus] = useState('true'); // 'true', 'false', 'all'
-  const [filterClient, setFilterClient] = useState('');
+  const [filterClient] = useState('');
 
   const [debouncedSearch, setDebouncedSearch] = useState('');
   useEffect(() => {
@@ -566,7 +566,7 @@ export default function Employees() {
                                 } else {
                                   alert('Download failed');
                                 }
-                              } catch(err) {
+                              } catch {
                                 alert('Failed to download');
                               }
                             }}

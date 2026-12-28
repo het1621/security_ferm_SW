@@ -17,9 +17,7 @@ const { logError, ERROR_SEVERITY, ERROR_CATEGORY } = require('../utils/errorLogg
 router.use(authMiddleware);
 router.use(requirePermission('manage_payroll'));
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Cash Flow Statement
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/cash-flow', async (req, res) => {
   try {
@@ -48,9 +46,7 @@ router.post('/cash-flow', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Financial KPIs (pure calculation)
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/kpis/calculate', async (req, res) => {
   try {
@@ -62,8 +58,8 @@ router.post('/kpis/calculate', async (req, res) => {
       const endDate   = req.body.end_date   || new Date().toISOString().split('T')[0];
 
       const [revenueRow, expensesRow, empRow, arRow, payablesRow, cashRow] = await Promise.all([
-        query(`SELECT COALESCE(SUM(final_amount),0) as total FROM invoices WHERE invoice_date BETWEEN $1 AND $2 AND status IN ('sent','paid','partially_paid')`, [startDate, endDate]),
-        query(`SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE expense_date BETWEEN $1 AND $2 AND status = 'approved'`, [startDate, endDate]),
+        query(`SELECT COALESCE(SUM(final_amount),0) as total FROM invoices WHERE invoice_date BETWEEN ? AND ? AND status IN ('sent','paid','partially_paid')`, [startDate, endDate]),
+        query(`SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE expense_date BETWEEN ? AND ? AND status = 'approved'`, [startDate, endDate]),
         query(`SELECT COUNT(*) as cnt FROM employees WHERE is_active = 1`),
         query(`SELECT COALESCE(SUM(payment_due),0) as total FROM invoices WHERE status IN ('sent','partially_paid','overdue')`),
         query(`SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE status = 'pending'`),
@@ -112,9 +108,7 @@ router.post('/kpis/calculate', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Financial Snapshots
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/snapshots/generate', async (req, res) => {
   try {
@@ -157,9 +151,7 @@ router.get('/snapshots', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Budgets
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/budgets', async (req, res) => {
   try {
@@ -262,7 +254,7 @@ router.post('/budgets/:id/approve', async (req, res) => {
   try {
     const id = parseInt(req.params.id);
     if (isNaN(id) || id <= 0) return res.status(400).json({ success: false, message: 'Invalid budget ID' });
-    const result = await reportService.approveBudget(id, req.user.id);
+    const result = await reportService.approveBudget(id, req.user.userId);
     res.json({ success: true, data: result });
   } catch (err) {
     logError({
@@ -277,9 +269,7 @@ router.post('/budgets/:id/approve', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Variance Analysis
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/variance/:budgetId', async (req, res) => {
   try {

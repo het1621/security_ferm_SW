@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Target, TrendingUp, AlertTriangle, Plus, Trash2, CheckCircle } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Target, AlertTriangle, Plus, Trash2, CheckCircle } from 'lucide-react';
 import api from '../services/api';
 
 export default function Budgets() {
@@ -24,10 +24,6 @@ export default function Budgets() {
   const [clients, setClients] = useState([]);
   const [vendors, setVendors] = useState([]);
 
-  useEffect(() => {
-    fetchData();
-  }, []);
-
   const fetchData = async () => {
     try {
       setLoading(true);
@@ -48,6 +44,29 @@ export default function Budgets() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [budRes, cliRes, venRes] = await Promise.all([
+          api.get('/budgets/vs-actual'),
+          api.get('/clients'),
+          api.get('/vendors'),
+        ]);
+        if (cancelled) return;
+        setBudgets(budRes.data || []);
+        setClients((cliRes.data || []).filter((c) => c.is_active !== 0 && c.is_active !== false));
+        setVendors((venRes.data || []).filter((v) => v.is_active !== 0 && v.is_active !== false));
+      } catch (err) {
+        console.error(err);
+        if (!cancelled) setError(err.response?.data?.message || err.message || 'Failed to load budgets');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const handleSave = async (e) => {
     e.preventDefault();

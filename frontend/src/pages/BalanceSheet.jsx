@@ -1,11 +1,9 @@
 import { useState, useEffect } from 'react';
-import { useAuth } from '../context/AuthContext';
 import { BarChart3, Download, RefreshCw, Calendar, GitCompare } from 'lucide-react';
 
 import api from '../services/api';
 
 export default function BalanceSheet() {
-  const { token } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -245,7 +243,7 @@ export default function BalanceSheet() {
   );
 }
 
-// ─── Sub-components ──────────────────────────────────────────────────────────
+// Sub-components
 function SectionHeader({ title, total, prev, compare }) {
   const fmt = (n) => {
     const num = parseFloat(n || 0);

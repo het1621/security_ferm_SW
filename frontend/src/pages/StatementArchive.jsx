@@ -1,8 +1,7 @@
 import { useState, useEffect } from 'react';
-import { Archive, FileText, Building2, IndianRupee, Users, Receipt, Search, Download, Eye, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Archive, FileText, Building2, IndianRupee, Users, Receipt, Search, Download, Eye, Trash2, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import api from '../services/api';
-import { getApiBaseUrl } from '../utils/apiUrl';
-import * as XLSX from 'xlsx';
+
 import StatementViewerModal from '../components/StatementViewerModal';
 
 const DOMAINS = [
@@ -107,7 +106,7 @@ export default function StatementArchive() {
       await api.delete(`/statements/${stmt.id}`);
       fetchStatements(pagination.page);
       fetchDomainCounts();
-    } catch (err) {
+    } catch {
       alert('Failed to archive statement');
     } finally {
       setArchiving(null);

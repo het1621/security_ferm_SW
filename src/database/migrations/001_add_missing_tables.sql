@@ -9,14 +9,14 @@ DROP TABLE IF EXISTS _migration_check;
 
 -- invoice_counters table for sequential invoice numbering
 CREATE TABLE IF NOT EXISTS invoice_counters (
-    fiscal_year TEXT PRIMARY KEY,
+    fiscal_year VARCHAR(255) PRIMARY KEY,
     last_number INTEGER NOT NULL DEFAULT 0,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- error_logs table (may not exist on older installs)
 CREATE TABLE IF NOT EXISTS error_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     error_type VARCHAR(100),
     error_message TEXT,
     stack_trace TEXT,
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS error_logs (
 
 -- expense_categories table (dynamic categories)
 CREATE TABLE IF NOT EXISTS expense_categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(100) NOT NULL UNIQUE,
     description TEXT,
     is_active INTEGER DEFAULT 1,
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS expense_categories (
 );
 
 -- Insert default expense categories if table is empty
-INSERT OR IGNORE INTO expense_categories (name) VALUES
+INSERT IGNORE INTO expense_categories (name) VALUES
 ('salary'), ('equipment'), ('vehicle'), ('office'),
 ('training'), ('miscellaneous'), ('other'),
 ('utilities'), ('supplies'), ('maintenance'),

@@ -25,9 +25,7 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
-// ═══════════════════════════════════════════════════════════════════════════
 // PF: Calculate (pure, no DB)
-// ═══════════════════════════════════════════════════════════════════════════
 router.post('/pf/calculate', async (req, res) => {
   try {
     const schema = Joi.object({
@@ -52,9 +50,7 @@ router.post('/pf/calculate', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // PF Accounts
-// ═══════════════════════════════════════════════════════════════════════════
 router.get('/pf/accounts', async (req, res) => {
   try {
     const result = await pfCalculator.listAccounts(req.query);
@@ -134,9 +130,7 @@ router.put('/pf/accounts/:empId', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // PF Contributions
-// ═══════════════════════════════════════════════════════════════════════════
 router.post('/pf/process', async (req, res) => {
   try {
     const schema = Joi.object({
@@ -214,9 +208,7 @@ router.get('/pf/interest/:empId', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // PF Loans
-// ═══════════════════════════════════════════════════════════════════════════
 router.post('/pf/loans', async (req, res) => {
   try {
     const schema = Joi.object({
@@ -273,9 +265,7 @@ router.get('/pf/loans/:empId', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // GRATUITY
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/gratuity/calculate', async (req, res) => {
   try {

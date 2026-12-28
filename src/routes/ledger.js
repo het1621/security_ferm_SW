@@ -47,44 +47,40 @@ router.get('/', async (req, res) => {
     let pc = 1;
 
     if (employee_id) {
-      conditions.push(`l.employee_id = $${pc++}`);
+      conditions.push('l.employee_id = ?');
       params.push(employee_id);
     }
-    
-    // C2, H1, H8: Case-insensitive status filter and null safety
+
     const lcStatus = status?.toLowerCase();
     if (lcStatus === 'settled') {
-      conditions.push(`l.payroll_id IS NOT NULL AND p.payment_status = 'paid'`);
+      conditions.push("l.payroll_id IS NOT NULL AND p.payment_status = 'paid'");
     } else if (lcStatus === 'unsettled') {
-      conditions.push(`(l.payroll_id IS NULL OR p.payment_status != 'paid' OR p.payment_status IS NULL)`);
+      conditions.push("(l.payroll_id IS NULL OR p.payment_status != 'paid' OR p.payment_status IS NULL)");
     }
 
-    // L7: Date filtering
     if (transaction_date_from) {
-      conditions.push(`l.transaction_date >= $${pc++}`);
+      conditions.push('l.transaction_date >= ?');
       params.push(transaction_date_from);
     }
     if (transaction_date_to) {
-      conditions.push(`l.transaction_date <= $${pc++}`);
+      conditions.push('l.transaction_date <= ?');
       params.push(transaction_date_to);
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    // M2: Dynamic sorting
     let orderBy = 'ORDER BY l.transaction_date DESC, l.created_at DESC';
     if (sort === 'amount') orderBy = 'ORDER BY l.amount DESC';
     else if (sort === 'category') orderBy = 'ORDER BY l.category ASC';
     else if (sort === 'employee') orderBy = 'ORDER BY e.full_name ASC';
 
-    // L4: Pagination
     let limitOffset = '';
     if (limit) {
-      limitOffset = `LIMIT $${pc++}`;
-      params.push(parseInt(limit));
+      limitOffset = 'LIMIT ?';
+      params.push(parseInt(limit, 10));
       if (offset) {
-        limitOffset += ` OFFSET $${pc++}`;
-        params.push(parseInt(offset));
+        limitOffset += ' OFFSET ?';
+        params.push(parseInt(offset, 10));
       }
     }
 
@@ -159,7 +155,7 @@ router.post('/', async (req, res) => {
 // DELETE /api/ledger/:id - Delete an unsettled transaction
 router.delete('/:id', async (req, res) => {
   try {
-    const check = await query('SELECT payroll_id FROM employee_ledger WHERE id = $1', [req.params.id]);
+    const check = await query('SELECT payroll_id FROM employee_ledger WHERE id = ?', [req.params.id]);
     if (check.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Transaction not found' });
     }
@@ -167,7 +163,7 @@ router.delete('/:id', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Cannot delete a settled transaction' });
     }
 
-    await query('DELETE FROM employee_ledger WHERE id = $1', [req.params.id]);
+    await query('DELETE FROM employee_ledger WHERE id = ?', [req.params.id]);
     // M4: Log deletion
     logger.info(`Ledger transaction ${req.params.id} deleted by user ${req.user.userId}`);
     

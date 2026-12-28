@@ -9,9 +9,7 @@ const { logError } = require('../utils/errorLogger');
 router.use(authMiddleware);
 router.use(requirePermission('view_balance_sheet'));
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/balance-sheet — Generate Balance Sheet as on a given date
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
     const { as_on_date, compare } = req.query;
@@ -49,9 +47,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/balance-sheet/generate — Generate & save to Statement Archive
-// ─────────────────────────────────────────────────────────────────────────────
 router.post('/generate', async (req, res) => {
   try {
     const { as_on_date } = req.body;
@@ -93,7 +89,7 @@ router.post('/generate', async (req, res) => {
   }
 });
 
-// ─── HELPERS ─────────────────────────────────────────────────────────────────
+// HELPERS
 
 function shiftYear(dateStr, offset) {
   const d = new Date(dateStr);
@@ -110,9 +106,7 @@ function formatDateShort(dateStr) {
 const roundToRupee = (n) => Math.round(n * 100) / 100;
 
 async function buildBalanceSheet(asOnDate) {
-  // ══════════════════════════════════════════════════════════════════════════
   // ASSETS
-  // ══════════════════════════════════════════════════════════════════════════
 
   // 1. Cash & Bank Balances — from bank_accounts + vouchers (H1: Fixed N+1 problem)
   // M7: COALESCE is standard SQL. M3: Opening balance defaults to 0. C2: Assuming opening balance as of company start.
@@ -124,18 +118,18 @@ async function buildBalanceSheet(asOnDate) {
     LEFT JOIN (
       SELECT debit_account_id, SUM(amount) as debit_total 
       FROM vouchers 
-      WHERE status = 'posted' AND voucher_date <= $1 
+      WHERE status = 'posted' AND voucher_date <= ? 
       GROUP BY debit_account_id
     ) dbt ON ba.id = dbt.debit_account_id
     LEFT JOIN (
       SELECT credit_account_id, SUM(amount) as credit_total 
       FROM vouchers 
-      WHERE status = 'posted' AND voucher_date <= $1 
+      WHERE status = 'posted' AND voucher_date <= ? 
       GROUP BY credit_account_id
     ) crt ON ba.id = crt.credit_account_id
     WHERE ba.is_active = 1
     ORDER BY ba.account_type, ba.account_name
-  `, [asOnDate]);
+  `, [asOnDate, asOnDate]);
 
   // L8: Filter out zero balance accounts to reduce clutter
   const nonZeroAccounts = bankAccounts.rows.filter(a => parseFloat(a.balance) !== 0);
@@ -153,7 +147,7 @@ async function buildBalanceSheet(asOnDate) {
     JOIN clients c ON i.client_id = c.id
     WHERE i.status NOT IN ('cancelled', 'paid')
       AND (i.final_amount - COALESCE(i.payment_received, 0)) > 0
-      AND i.invoice_date <= $1
+      AND i.invoice_date <= ?
     GROUP BY c.name
     ORDER BY amount_due DESC
   `, [asOnDate]);
@@ -163,7 +157,7 @@ async function buildBalanceSheet(asOnDate) {
   const creditNotesTotal = await query(`
     SELECT COALESCE(SUM(amount), 0) as total
     FROM vouchers
-    WHERE voucher_type = 'credit_note' AND status = 'posted' AND voucher_date <= $1
+    WHERE voucher_type = 'credit_note' AND status = 'posted' AND voucher_date <= ?
   `, [asOnDate]);
   const totalCreditNotes = parseFloat(creditNotesTotal.rows[0]?.total || 0);
   const totalReceivables = roundToRupee(Math.max(0, totalReceivablesGross - totalCreditNotes));
@@ -175,20 +169,18 @@ async function buildBalanceSheet(asOnDate) {
     LEFT JOIN payroll p ON l.payroll_id = p.id
     WHERE l.type = 'salary_advance'
       AND (l.payroll_id IS NULL OR p.payment_status = 'pending')
-      AND l.transaction_date <= $1
+      AND l.transaction_date <= ?
   `, [asOnDate]);
   const totalAdvances = roundToRupee(parseFloat(advances.rows[0]?.total || 0));
 
-  // ══════════════════════════════════════════════════════════════════════════
   // LIABILITIES
-  // ══════════════════════════════════════════════════════════════════════════
 
   // 4. Salary Payable — pending payroll
   const salaryPayable = await query(`
     SELECT COALESCE(SUM(net_salary), 0) as total
     FROM payroll
     WHERE payment_status = 'pending'
-      AND payroll_month <= $1
+      AND payroll_month <= ?
   `, [asOnDate]);
   const totalSalaryPayable = roundToRupee(parseFloat(salaryPayable.rows[0]?.total || 0));
 
@@ -200,7 +192,7 @@ async function buildBalanceSheet(asOnDate) {
       COALESCE(SUM(tax_deduction), 0) as tds_payable
     FROM payroll
     WHERE payment_status = 'pending'
-      AND payroll_month <= $1
+      AND payroll_month <= ?
   `, [asOnDate]);
   const pfPayable = roundToRupee(parseFloat(statutoryDues.rows[0]?.pf_payable || 0));
   const esiPayable = roundToRupee(parseFloat(statutoryDues.rows[0]?.esi_payable || 0));
@@ -213,7 +205,7 @@ async function buildBalanceSheet(asOnDate) {
       0 as input_credit
     FROM invoices
     WHERE status NOT IN ('cancelled')
-      AND invoice_date <= $1
+      AND invoice_date <= ?
   `, [asOnDate]);
   const outputGst = parseFloat(gstData.rows[0]?.output_gst || 0);
   const inputCredit = parseFloat(gstData.rows[0]?.input_credit || 0);
@@ -224,13 +216,11 @@ async function buildBalanceSheet(asOnDate) {
     SELECT COALESCE(SUM(amount), 0) as total
     FROM expenses
     WHERE status = 'approved'
-      AND expense_date <= $1
+      AND expense_date <= ?
   `, [asOnDate]);
   const totalExpensePayables = roundToRupee(parseFloat(expensePayables.rows[0]?.total || 0));
 
-  // ══════════════════════════════════════════════════════════════════════════
   // CAPITAL / OWNER'S EQUITY
-  // ══════════════════════════════════════════════════════════════════════════
 
   // Net Profit from P&L (Revenue - Expenses - Payroll)
   // C6: Configure FY Start
@@ -244,20 +234,20 @@ async function buildBalanceSheet(asOnDate) {
     SELECT COALESCE(SUM(payment_received), 0) as total
     FROM invoices
     WHERE status != 'cancelled'
-      AND invoice_date >= $1 AND invoice_date <= $2
+      AND invoice_date >= ? AND invoice_date <= ?
   `, [fyStart, asOnDate]);
 
   const totalExpensesResult = await query(`
     SELECT COALESCE(SUM(amount), 0) as total
     FROM expenses
     WHERE status IN ('approved', 'paid')
-      AND expense_date >= $1 AND expense_date <= $2
+      AND expense_date >= ? AND expense_date <= ?
   `, [fyStart, asOnDate]);
 
   const totalPayrollResult = await query(`
     SELECT COALESCE(SUM(gross_salary), 0) as total
     FROM payroll
-    WHERE payroll_month >= $1 AND payroll_month <= $2
+    WHERE payroll_month >= ? AND payroll_month <= ?
   `, [fyStart, asOnDate]);
 
   // H2: Safe numeric parsing
@@ -272,9 +262,7 @@ async function buildBalanceSheet(asOnDate) {
   const openingCapital = 0; // Configured or entered manually in the future
   const capital = roundToRupee(openingCapital + netProfit);
 
-  // ══════════════════════════════════════════════════════════════════════════
   // COMPILE BALANCE SHEET
-  // ══════════════════════════════════════════════════════════════════════════
 
   // H8: Credit notes moved to reduce receivables, not part of current liabilities
   const totalCurrentLiabilities = roundToRupee(totalSalaryPayable + pfPayable + esiPayable + tdsPayable + gstPayable + totalExpensePayables);

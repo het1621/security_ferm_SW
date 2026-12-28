@@ -12,9 +12,41 @@ const rateLimit = require('express-rate-limit');
 const { createLogger } = require('./utils/secureLogger');
 const cookieParser = require('cookie-parser');
 const fs = require('fs');
+const path = require('path');
+const { getPublicAssetsRoot, ensureDir } = require('./utils/fileStorage');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Trust first reverse proxy (Nginx/Caddy/ALB) so secure cookies & rate limits see real client IP
+if (isProduction || process.env.TRUST_PROXY === 'true') {
+  app.set('trust proxy', 1);
+}
+
+// Explicit origin allowlist from env; dev allows local frontend/API origins only
+function getAllowedOrigins() {
+  const configured = (process.env.ALLOWED_ORIGINS || process.env.FRONTEND_URL || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (configured.length > 0) {
+    return new Set(configured);
+  }
+  if (!isProduction) {
+    return new Set([
+      `http://localhost:${PORT}`,
+      `http://127.0.0.1:${PORT}`,
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+    ]);
+  }
+  return new Set();
+}
+
+const allowedOrigins = getAllowedOrigins();
 
 // Security middleware with Content Security Policy
 app.use(
@@ -22,45 +54,31 @@ app.use(
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'"],
+        scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-        imgSrc: ["'self'", 'data:', 'blob:', 'http://localhost:*', 'http://127.0.0.1:*', 'http://10.*:*', 'http://192.168.*:*', 'http://172.*:*'],
-        connectSrc: ["'self'", 'http://localhost:*', 'http://127.0.0.1:*', 'ws://localhost:*', 'http://10.*:*', 'http://192.168.*:*', 'http://172.*:*', 'ws://10.*:*', 'ws://192.168.*:*'],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        connectSrc: ["'self'", ...Array.from(allowedOrigins)],
         objectSrc: ["'none'"],
-        upgradeInsecureRequests: null,
+        baseUri: ["'self'"],
+        frameAncestors: ["'none'"],
+        upgradeInsecureRequests: isProduction ? [] : null,
       },
     },
   })
 );
 
-// CORS: Restrict origins to prevent CSRF attacks
-// LAN-aware CORS — allows localhost AND all private LAN IP ranges
-// This is required for browser-only client PCs on the same WiFi network
-function isLanOrigin(origin) {
-  if (!origin) return true; // non-browser (curl, mobile app)
-  try {
-    const url = new URL(origin);
-    const host = url.hostname;
-    // localhost variants
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
-    // LAN private ranges: 192.168.x.x, 10.x.x.x, 172.16-31.x.x
-    if (/^192\.168\./.test(host)) return true;
-    if (/^10\./.test(host)) return true;
-    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
-  } catch (_) {}
-  return false;
-}
-
 app.use(cors({
-  origin: function(origin, callback) {
-    if (isLanOrigin(origin)) return callback(null, true);
-    logger.warn(`⚠️  CORS blocked origin: ${origin}`);
-    callback(new Error('Not allowed by CORS'));
+  origin: function (origin, callback) {
+    if (!origin) return callback(null, true); // Same-origin or non-browser client
+    const normalized = origin.replace(/\/+$/, '');
+    if (allowedOrigins.has(normalized)) return callback(null, true);
+    logger.warn(`CORS blocked origin: ${origin}`);
+    return callback(new Error('Not allowed by CORS'));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-master-passcode', 'x-refresh-token'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'Idempotency-Key', 'X-Request-Id'],
   maxAge: 86400
 }));
 app.use(cookieParser());
@@ -71,10 +89,10 @@ const limiter = rateLimit({
   max: 500
 });
 
-// Stricter limits for sensitive operations (Issue #13)
+// Stricter limits for sensitive operations
 const strictLimiter = rateLimit({
-  windowMs: 60 * 1000,  // 1 minute
-  max: 15               // Max 15 requests per minute
+  windowMs: 60 * 1000,
+  max: 15
 });
 
 app.use('/api/payroll', strictLimiter);
@@ -82,22 +100,32 @@ app.use('/api/invoices', strictLimiter);
 app.use('/api/bank-reconciliation', strictLimiter);
 app.use('/api/', limiter);
 
-// Serve static files (documents/uploads)
-const path = require('path');
-const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-// Serve uploads securely as attachments to prevent XSS
-app.use('/uploads', express.static(uploadDir, {
-  setHeaders: (res, path, stat) => {
-    res.set('Content-Disposition', 'attachment');
+// Explicit 404 for legacy /uploads path so it never falls through to the SPA index.html
+app.use('/uploads', (req, res) => {
+  res.status(404).json({ success: false, message: 'Not found' });
+});
+
+// Only non-sensitive public branding assets (e.g., company logos) are served statically.
+// Private documents (employee files, expense receipts, imports) live outside the web root
+// and are served solely through authenticated, audited download endpoints.
+const publicAssetsDir = ensureDir(getPublicAssetsRoot());
+app.use('/public-assets', express.static(publicAssetsDir, {
+  dotfiles: 'deny',
+  index: false,
+  setHeaders: (res) => {
     res.set('X-Content-Type-Options', 'nosniff');
   }
 }));
 
-// Body parsing
-app.use(express.json({ limit: '10mb' }));
+// Body parsing (preserve raw bytes for HMAC webhook signature verification)
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, res, buf) => {
+    if (req.originalUrl && req.originalUrl.startsWith('/api/billing/webhook')) {
+      req.rawBody = buf;
+    }
+  },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // Global Request Timeout (15 seconds)
@@ -116,8 +144,12 @@ function extendTimeout(req, res, next) {
   next();
 }
 
-// Logging — secure logger redacts sensitive fields (passwords, Aadhaar, bank details)
+// Logging — secure logger assigns request ID and redacts sensitive fields
 app.use(createLogger());
+
+// Tenant resolution — resolves subdomain or verified custom domain in SaaS mode
+const { tenantResolverMiddleware } = require('./middleware/tenantResolver');
+app.use(tenantResolverMiddleware);
 
 // Routes
 const authRoutes = require('./routes/auth');
@@ -136,6 +168,8 @@ const { startBackupJob } = require('./utils/backupJob');
 const { initCronJobs } = require('./services/cronService');
 
 // Mount Routes
+app.use('/api/saas', require('./routes/signup'));
+app.use('/api/billing', require('./routes/billing'));
 app.use('/api/auth', authRoutes);
 app.use('/api/employees', employeesRoutes);
 app.use('/api/clients', clientsRoutes);
@@ -166,9 +200,9 @@ app.use('/api/gst', require('./routes/gst-compliance'));
 app.use('/api/financial-reports', require('./routes/financial-reports'));
 app.use('/api/workflows', require('./routes/workflows'));
 app.use('/api/backups', require('./routes/backups'));
+app.use('/api/dpdp', require('./routes/dpdp'));
 app.use('/api/audit-logs', require('./routes/audit-logs'));
 app.use('/api/budgets', require('./routes/budgets'));
-app.use('/api/license', require('./routes/license'));
 
 // Health check
 app.get('/health', (req, res) => {
@@ -196,46 +230,37 @@ let server;
 
 // Initialize scheduled cron jobs and HTTP server only when not in test environment
 if (process.env.NODE_ENV !== 'test') {
-  startScheduledJobs();
-  startBackupJob();
-  initCronJobs();
+  const { isMultiTenantEnabled } = require('./tenancy/tenantContext');
 
-  // ── Async startup: init MySQL pool, then start HTTP server ──────────
-  const { initDB } = require('./database/connection');
-  const os = require('os');
-
-  function getLanIP() {
-    const interfaces = os.networkInterfaces();
-    for (const iface of Object.values(interfaces)) {
-      for (const alias of iface) {
-        if (alias.family === 'IPv4' && !alias.internal) {
-          return alias.address;
-        }
-      }
+  const startServer = async () => {
+    if (isMultiTenantEnabled()) {
+      const { initMasterDB } = require('./database/masterConnection');
+      await initMasterDB();
+      logger.info(`Multi-tenant SaaS mode active (master DB: ${process.env.MASTER_DB_NAME || 'saas_master'})`);
+    } else {
+      const { initDB } = require('./database/connection');
+      await initDB();
+      logger.info(`Single-tenant mode active (DB: ${process.env.DB_HOST}:${process.env.DB_PORT || 3306}/${process.env.DB_NAME})`);
     }
-    return 'unknown';
-  }
 
-  initDB()
-    .then(() => {
-      server = app.listen(PORT, '0.0.0.0', () => {
-        const lanIP = getLanIP();
-        process.env.SERVER_LAN_IP = lanIP;
-        logger.info(`\n🚀 Security Firm Server running on port ${PORT}`);
-        logger.info(`🖥️  Local:   http://localhost:${PORT}`);
-        logger.info(`🌐 Network: http://${lanIP}:${PORT}  ← Share this with LAN users`);
-        logger.info(`📊 Environment: ${process.env.NODE_ENV}`);
-        logger.info(`🗄️  Database: MySQL @ ${process.env.DB_HOST}:${process.env.DB_PORT || 3306}/${process.env.DB_NAME}\n`);
-      });
-    })
-    .catch(err => {
-      logger.error('❌ Failed to start server — database connection error:', err.message);
-      logger.error('   Check your MySQL credentials in .env or the app settings.');
-      process.exit(1);
+    startScheduledJobs();
+    startBackupJob();
+    initCronJobs();
+
+    server = app.listen(PORT, HOST, () => {
+      logger.info(`Security Firm Server listening on http://${HOST}:${PORT}`);
+      logger.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
     });
+  };
+
+  startServer().catch((err) => {
+    logger.error('❌ Failed to start server — database connection error:', err.message);
+    logger.error('   Check your MySQL credentials in .env or the app settings.');
+    process.exit(1);
+  });
 }
 
-// ── Graceful Shutdown ────────────────────────────────────────────────────────
+// Graceful Shutdown
 const gracefulShutdown = async (signal) => {
   logger.info(`\n${signal} signal received: closing HTTP server`);
   if (server) {
@@ -247,6 +272,10 @@ const gracefulShutdown = async (signal) => {
           await pool.end();
           logger.info('MySQL pool closed.');
         }
+        const { closeAllPools } = require('./tenancy/tenantPoolManager');
+        await closeAllPools();
+        const { closeMasterPool } = require('./database/masterConnection');
+        await closeMasterPool();
       } catch (err) {
         logger.error('Error closing MySQL pool:', err.message);
       }

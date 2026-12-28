@@ -1,11 +1,8 @@
 import { useState, useEffect } from 'react';
-import { useAuth } from '../context/AuthContext';
-import { Landmark, CheckCircle, XCircle, Calendar, RefreshCw, FileText, AlertCircle } from 'lucide-react';
-
+import { Landmark, CheckCircle, RefreshCw } from 'lucide-react';
 import api from '../services/api';
 
 export default function BankReconciliation() {
-  const { token } = useAuth();
   const [accounts, setAccounts] = useState([]);
   const [selectedAccount, setSelectedAccount] = useState('');
   const [entries, setEntries] = useState([]);
@@ -44,7 +41,7 @@ export default function BankReconciliation() {
           setSelectedAccount(bankAcc?.id || activeAccounts[0].id);
         }
       }
-    } catch (e) { setError('Failed to fetch bank accounts'); }
+    } catch { setError('Failed to fetch bank accounts'); }
   };
 
   const fetchEntries = async () => {
@@ -149,7 +146,7 @@ export default function BankReconciliation() {
       const data = res;
       if (data.success) { setSuccess(data.message); fetchEntries(); }
       else setError(data.message);
-    } catch (e) { setError('Failed to unreconcile'); }
+    } catch { setError('Failed to unreconcile'); }
     setTimeout(() => setSuccess(''), 3000);
   };
 
@@ -183,7 +180,7 @@ export default function BankReconciliation() {
         setAccountForm({ account_name: '', account_type: 'bank', account_number: '', bank_name: '', ifsc_code: '', branch: '', opening_balance: 0, opening_balance_date: '' });
         fetchAccounts();
       } else setError(res.message);
-    } catch (e) { setError('Failed to add account'); }
+    } catch { setError('Failed to add account'); }
     setTimeout(() => setSuccess(''), 3000);
   };
 
@@ -195,8 +192,6 @@ export default function BankReconciliation() {
     return num.toLocaleString('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
   };
   
-  const currentAccount = accounts.find(a => a.id === parseInt(selectedAccount));
-
   // Filter entries based on statusFilter (L2)
   const filteredEntries = entries.filter(e => {
     if (statusFilter === 'reconciled') return e.is_reconciled;

@@ -5,10 +5,159 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { query } = require('../database/connection');
 const { authMiddleware, requireRole } = require('../middleware/auth');
+const { requirePlanLimit } = require('../middleware/entitlements');
 const crypto = require('crypto');
 const { sendEmail } = require('../utils/email');
 const rateLimit = require('express-rate-limit');
 const { logError } = require('../utils/errorLogger');
+const dbConnection = require('../database/connection');
+const {
+  isMultiTenantEnabled,
+  getTenantContext,
+  runWithTenant,
+  normalizeSlug,
+} = require('../tenancy/tenantContext');
+const {
+  getCompanyBySlug,
+  lookupCompaniesByEmail,
+  buildTenantContext,
+} = require('../tenancy/tenantPoolManager');
+const {
+  syncUserDirectoryEntry,
+  updateUserDirectoryEmail,
+} = require('../database/masterConnection');
+
+const isProduction = process.env.NODE_ENV === 'production';
+
+async function resolveAuthTenant(req, { email = null, slug = null, requireMatch = true } = {}) {
+  if (!isMultiTenantEnabled()) {
+    return { tenant: null };
+  }
+
+  const hostTenant = req.tenant || getTenantContext();
+  const explicitSlug = slug ? normalizeSlug(slug) : null;
+
+  if (slug && !explicitSlug) {
+    return { error: { status: 400, errorCode: 'INVALID_COMPANY_SLUG', message: 'Invalid workspace slug format' } };
+  }
+
+  if (hostTenant && hostTenant.companyId) {
+    if (explicitSlug && hostTenant.companySlug !== explicitSlug && requireMatch) {
+      return {
+        error: {
+          status: 403,
+          errorCode: 'TENANT_MISMATCH',
+          message: 'Workspace slug does not match this subdomain',
+        },
+      };
+    }
+    return { tenant: hostTenant };
+  }
+
+  if (explicitSlug) {
+    const company = await getCompanyBySlug(explicitSlug);
+    if (!company) {
+      return {
+        error: {
+          status: 401,
+          errorCode: ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Invalid email or password',
+        },
+      };
+    }
+    try {
+      const tenantCtx = await buildTenantContext(company);
+      return { tenant: tenantCtx };
+    } catch (err) {
+      return {
+        error: {
+          status: err.statusCode || 403,
+          errorCode: err.errorCode || 'TENANT_UNAVAILABLE',
+          message: err.message,
+        },
+      };
+    }
+  }
+
+  if (email) {
+    const matches = await lookupCompaniesByEmail(email);
+    if (matches.length === 0) {
+      return {
+        error: {
+          status: 401,
+          errorCode: ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Invalid email or password',
+        },
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        error: {
+          status: 409,
+          errorCode: 'COMPANY_SLUG_REQUIRED',
+          message: 'Multiple workspaces match this email. Please provide your company workspace slug to sign in.',
+        },
+      };
+    }
+    try {
+      const tenantCtx = await buildTenantContext(matches[0]);
+      return { tenant: tenantCtx };
+    } catch (err) {
+      return {
+        error: {
+          status: err.statusCode || 403,
+          errorCode: err.errorCode || 'TENANT_UNAVAILABLE',
+          message: err.message,
+        },
+      };
+    }
+  }
+
+  return {
+    error: {
+      status: 400,
+      errorCode: 'COMPANY_SLUG_REQUIRED',
+      message: 'Workspace subdomain or company_slug is required',
+    },
+  };
+}
+
+async function runMaybeWithTenant(tenantCtx, fn) {
+  if (tenantCtx && tenantCtx.companyId) {
+    return runWithTenant(tenantCtx, fn);
+  }
+  return fn();
+}
+
+function getCookieOptions(maxAge) {
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: 'strict',
+    maxAge,
+  };
+}
+
+function isValidSetupNonce(req) {
+  const expected = process.env.SETUP_INIT_NONCE;
+  if (!expected) {
+    return !isProduction;
+  }
+  const provided = req.headers['x-setup-nonce'] || req.body?.setup_nonce || '';
+  if (typeof provided !== 'string' || !provided) return false;
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+const setupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: { success: false, message: 'Too many setup attempts, please try again later' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 const ERROR_CODES = {
   // Auth errors
@@ -42,10 +191,10 @@ const loginLimiter = rateLimit({
 // POST /api/auth/login
 router.post('/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, company_slug } = req.body;
     
-    // Validation
-    if (!email || !password) {
+    // Validation (reject non-string parameter pollution)
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       return res.status(400).json({
         success: false,
         errorCode: ERROR_CODES.MISSING_FIELDS,
@@ -67,88 +216,100 @@ router.post('/login', loginLimiter, async (req, res) => {
       });
     }
 
-    // Find user
-    const result = await query('SELECT * FROM users WHERE email = $1 AND is_active = 1', [email.toLowerCase()]);
-    
-    if (result.rows.length === 0) {
-      logger.warn(`⚠️ Failed login attempt: Unknown user or inactive (${email}) from IP ${req.ip}`);
-      return res.status(401).json({
+    const resolved = await resolveAuthTenant(req, {
+      email: email.trim().toLowerCase(),
+      slug: typeof company_slug === 'string' ? company_slug : null,
+    });
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
         success: false,
-        errorCode: ERROR_CODES.INVALID_CREDENTIALS,
-        message: 'Invalid email or password',
-        details: { attemptedEmail: email }
+        errorCode: resolved.error.errorCode,
+        message: resolved.error.message,
       });
     }
+    const tenantCtx = resolved.tenant;
+    if (tenantCtx) req.tenant = tenantCtx;
 
-    const user = result.rows[0];
-    
-    // Verify password
-    const isValidPassword = await bcrypt.compare(password, user.password_hash);
-    if (!isValidPassword) {
-      logger.warn(`⚠️ Failed login attempt: Invalid password for ${email} from IP ${req.ip}`);
-      return res.status(401).json({
-        success: false,
-        errorCode: ERROR_CODES.INVALID_CREDENTIALS,
-        message: 'Invalid email or password',
-        details: { attemptedEmail: email }
-      });
-    }
-
-    // Update last login
-    await query('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = $1', [user.id]);
-
-    const parsedPermissions = user.permissions ? JSON.parse(user.permissions) : [];
-    
-    // Create JWT token (default 8h)
-    const jwtExpiry = process.env.JWT_EXPIRY || process.env.JWT_EXPIRES_IN || process.env.JWT_ACCESS_EXPIRY || '8h';
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role, name: user.full_name, permissions: parsedPermissions },
-      process.env.JWT_SECRET,
-      { expiresIn: jwtExpiry }
-    );
-
-    // Create refresh token
-    const refreshToken = crypto.randomBytes(40).toString('hex');
-    const refreshExpires = new Date();
-    refreshExpires.setDate(refreshExpires.getDate() + 7);
-
-    await query(
-      'INSERT INTO refresh_tokens (user_id, token, expires_at, ip_address) VALUES ($1, $2, $3, $4)',
-      [user.id, refreshToken, refreshExpires, req.ip]
-    );
-
-    // Set cookies
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
-      maxAge: 8 * 60 * 60 * 1000 // 8 hours
-    });
-    
-    res.cookie('refreshToken', refreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
-
-    logger.info(`✅ Successful login: ${email} from IP ${req.ip}`);
-
-    res.json({
-      success: true,
-      message: 'Login successful',
-      data: {
-        token,
-        refreshToken,
-        user: {
-          id: user.id,
-          email: user.email,
-          full_name: user.full_name,
-          role: user.role,
-          phone: user.phone,
-          permissions: parsedPermissions
-        }
+    return await runMaybeWithTenant(tenantCtx, async () => {
+      // Find user
+      const result = await query('SELECT * FROM users WHERE email = ? AND is_active = 1', [email.toLowerCase()]);
+      
+      if (result.rows.length === 0) {
+        logger.warn(`⚠️ Failed login attempt: Unknown user or inactive (${email}) from IP ${req.ip}`);
+        return res.status(401).json({
+          success: false,
+          errorCode: ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Invalid email or password',
+          details: { attemptedEmail: email }
+        });
       }
+
+      const user = result.rows[0];
+      
+      // Verify password
+      const isValidPassword = await bcrypt.compare(password, user.password_hash);
+      if (!isValidPassword) {
+        logger.warn(`⚠️ Failed login attempt: Invalid password for ${email} from IP ${req.ip}`);
+        return res.status(401).json({
+          success: false,
+          errorCode: ERROR_CODES.INVALID_CREDENTIALS,
+          message: 'Invalid email or password',
+          details: { attemptedEmail: email }
+        });
+      }
+
+      // Update last login
+      await query('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
+
+      const parsedPermissions = user.permissions ? JSON.parse(user.permissions) : [];
+
+      // Create JWT token (default 8h) with live tokenVersion and tenant claim
+      const jwtExpiry = process.env.JWT_EXPIRY || process.env.JWT_EXPIRES_IN || process.env.JWT_ACCESS_EXPIRY || '8h';
+      const tokenPayload = {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        name: user.full_name,
+        permissions: parsedPermissions,
+        tokenVersion: user.token_version ?? 0,
+        ...(tenantCtx ? { companyId: tenantCtx.companyId, companySlug: tenantCtx.companySlug } : {}),
+      };
+      const token = jwt.sign(tokenPayload, process.env.JWT_SECRET, { expiresIn: jwtExpiry });
+
+      // Create refresh token stored exclusively in an HttpOnly cookie
+      const refreshToken = crypto.randomBytes(40).toString('hex');
+      const refreshExpires = new Date();
+      refreshExpires.setDate(refreshExpires.getDate() + 7);
+
+      await query(
+        'INSERT INTO refresh_tokens (user_id, token, expires_at, ip_address) VALUES (?, ?, ?, ?)',
+        [user.id, refreshToken, refreshExpires, req.ip]
+      );
+
+      res.cookie('token', token, getCookieOptions(8 * 60 * 60 * 1000));
+      res.cookie('refreshToken', refreshToken, getCookieOptions(7 * 24 * 60 * 60 * 1000));
+      if (tenantCtx) {
+        res.cookie('tenantSlug', tenantCtx.companySlug, getCookieOptions(7 * 24 * 60 * 60 * 1000));
+      }
+
+      logger.info(`Successful login: ${email} from IP ${req.ip}`);
+
+      return res.json({
+        success: true,
+        message: 'Login successful',
+        data: {
+          token,
+          user: {
+            id: user.id,
+            email: user.email,
+            full_name: user.full_name,
+            role: user.role,
+            phone: user.phone,
+            permissions: parsedPermissions,
+            ...(tenantCtx ? { companyId: tenantCtx.companyId, companySlug: tenantCtx.companySlug } : {}),
+          }
+        }
+      });
     });
   } catch (error) {
     // Specific error handling
@@ -189,13 +350,21 @@ router.post('/logout', async (req, res) => {
   const refreshToken = req.cookies?.refreshToken || req.body?.refreshToken || req.headers['x-refresh-token'];
   if (refreshToken) {
     try {
-      await query('DELETE FROM refresh_tokens WHERE token = $1', [refreshToken]);
+      const resolved = await resolveAuthTenant(req, {
+        slug: req.body?.company_slug || req.cookies?.tenantSlug || null,
+      });
+      if (!resolved.error) {
+        await runMaybeWithTenant(resolved.tenant, async () => {
+          await query('DELETE FROM refresh_tokens WHERE token = ?', [refreshToken]);
+        });
+      }
     } catch (err) {
       logger.error('Error deleting refresh token on logout:', err);
     }
   }
-  res.clearCookie('token', { httpOnly: true, secure: false, sameSite: 'strict' });
-  res.clearCookie('refreshToken', { httpOnly: true, secure: false, sameSite: 'strict' });
+  res.clearCookie('token', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
+  res.clearCookie('refreshToken', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
+  res.clearCookie('tenantSlug', { httpOnly: true, secure: isProduction, sameSite: 'strict' });
   res.json({ success: true, message: 'Logged out successfully' });
 });
 
@@ -212,70 +381,85 @@ router.post('/refresh', async (req, res) => {
       });
     }
 
-    const result = await query(
-      'SELECT * FROM refresh_tokens WHERE token = $1 AND expires_at > CURRENT_TIMESTAMP',
-      [refreshToken]
-    );
-    
-    if (result.rows.length === 0) {
-      return res.status(401).json({
+    const resolved = await resolveAuthTenant(req, {
+      slug: req.body?.company_slug || req.cookies?.tenantSlug || null,
+    });
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
         success: false,
-        errorCode: 'INVALID_REFRESH_TOKEN',
-        message: 'Refresh token is invalid or expired'
+        errorCode: resolved.error.errorCode,
+        message: resolved.error.message,
       });
     }
+    const tenantCtx = resolved.tenant;
+    if (tenantCtx) req.tenant = tenantCtx;
 
-    const userId = result.rows[0].user_id;
-    const userResult = await query(
-      'SELECT * FROM users WHERE id = $1 AND is_active = 1',
-      [userId]
-    );
-    
-    if (userResult.rows.length === 0) {
-      return res.status(401).json({
-        success: false,
-        errorCode: ERROR_CODES.USER_INACTIVE,
-        message: 'User is no longer active'
-      });
-    }
+    return await runMaybeWithTenant(tenantCtx, async () => {
+      const result = await query(
+        'SELECT * FROM refresh_tokens WHERE token = ? AND expires_at > CURRENT_TIMESTAMP',
+        [refreshToken]
+      );
+      
+      if (result.rows.length === 0) {
+        return res.status(401).json({
+          success: false,
+          errorCode: 'INVALID_REFRESH_TOKEN',
+          message: 'Refresh token is invalid or expired'
+        });
+      }
 
-    const user = userResult.rows[0];
-    const parsedPermissions = user.permissions ? JSON.parse(user.permissions) : [];
-    
-    const jwtExpiry = process.env.JWT_EXPIRY || process.env.JWT_EXPIRES_IN || process.env.JWT_ACCESS_EXPIRY || '8h';
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role, name: user.full_name, permissions: parsedPermissions },
-      process.env.JWT_SECRET,
-      { expiresIn: jwtExpiry }
-    );
+      const userId = result.rows[0].user_id;
+      const userResult = await query(
+        'SELECT * FROM users WHERE id = ? AND is_active = 1',
+        [userId]
+      );
+      
+      if (userResult.rows.length === 0) {
+        return res.status(401).json({
+          success: false,
+          errorCode: ERROR_CODES.USER_INACTIVE,
+          message: 'User is no longer active'
+        });
+      }
 
-    // Invalidate old refresh token (Token Rotation)
-    await query('DELETE FROM refresh_tokens WHERE token = $1', [refreshToken]);
+      const user = userResult.rows[0];
+      const parsedPermissions = user.permissions ? JSON.parse(user.permissions) : [];
 
-    // Issue new refresh token
-    const newRefreshToken = crypto.randomBytes(40).toString('hex');
-    const newExpiry = new Date();
-    newExpiry.setDate(newExpiry.getDate() + 7);
-    await query(
-      'INSERT INTO refresh_tokens (user_id, token, expires_at, ip_address) VALUES ($1, $2, $3, $4)',
-      [userId, newRefreshToken, newExpiry, req.ip]
-    );
+      const jwtExpiry = process.env.JWT_EXPIRY || process.env.JWT_EXPIRES_IN || process.env.JWT_ACCESS_EXPIRY || '8h';
+      const token = jwt.sign(
+        {
+          userId: user.id,
+          email: user.email,
+          role: user.role,
+          name: user.full_name,
+          permissions: parsedPermissions,
+          tokenVersion: user.token_version ?? 0,
+          ...(tenantCtx ? { companyId: tenantCtx.companyId, companySlug: tenantCtx.companySlug } : {}),
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: jwtExpiry }
+      );
 
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
-      maxAge: 8 * 60 * 60 * 1000 // 8 hours
+      // Invalidate old refresh token (Token Rotation)
+      await query('DELETE FROM refresh_tokens WHERE token = ?', [refreshToken]);
+
+      // Issue new refresh token strictly via HttpOnly cookie
+      const newRefreshToken = crypto.randomBytes(40).toString('hex');
+      const newExpiry = new Date();
+      newExpiry.setDate(newExpiry.getDate() + 7);
+      await query(
+        'INSERT INTO refresh_tokens (user_id, token, expires_at, ip_address) VALUES (?, ?, ?, ?)',
+        [userId, newRefreshToken, newExpiry, req.ip]
+      );
+
+      res.cookie('token', token, getCookieOptions(8 * 60 * 60 * 1000));
+      res.cookie('refreshToken', newRefreshToken, getCookieOptions(7 * 24 * 60 * 60 * 1000));
+      if (tenantCtx) {
+        res.cookie('tenantSlug', tenantCtx.companySlug, getCookieOptions(7 * 24 * 60 * 60 * 1000));
+      }
+
+      return res.json({ success: true, token });
     });
-
-    res.cookie('refreshToken', newRefreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
-
-    res.json({ success: true, token, refreshToken: newRefreshToken });
   } catch (err) {
     logError(err, req, { feature: 'auth' });
     logger.error('Refresh error:', err);
@@ -291,7 +475,7 @@ router.post('/refresh', async (req, res) => {
 router.get('/me', authMiddleware, async (req, res) => {
   try {
     const result = await query(
-      'SELECT id, email, full_name, role, phone, last_login, created_at FROM users WHERE id = $1',
+      'SELECT id, email, full_name, role, phone, last_login, created_at FROM users WHERE id = ?',
       [req.user.userId]
     );
     if (result.rows.length === 0) {
@@ -312,8 +496,9 @@ router.put('/update-profile', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and full name are required' });
     }
 
+    const prevEmail = req.user.email;
     const result = await query(
-      'UPDATE users SET email = $1, full_name = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3',
+      'UPDATE users SET email = ?, full_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
       [email.toLowerCase(), full_name, req.user.userId]
     );
 
@@ -321,7 +506,11 @@ router.put('/update-profile', authMiddleware, async (req, res) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    const updated = await query('SELECT id, email, full_name, role, phone FROM users WHERE id = $1', [req.user.userId]);
+    if (req.user.companyId) {
+      await updateUserDirectoryEmail(prevEmail, email.toLowerCase(), req.user.companyId);
+    }
+
+    const updated = await query('SELECT id, email, full_name, role, phone FROM users WHERE id = ?', [req.user.userId]);
     res.json({ success: true, message: 'Profile updated successfully', data: updated.rows[0] });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'auth' });
@@ -344,7 +533,7 @@ router.post('/change-password', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'New password must be at least 6 characters' });
     }
 
-    const result = await query('SELECT password_hash FROM users WHERE id = $1', [req.user.userId]);
+    const result = await query('SELECT password_hash FROM users WHERE id = ?', [req.user.userId]);
     const user = result.rows[0];
 
     const isValid = await bcrypt.compare(current_password, user.password_hash);
@@ -353,7 +542,11 @@ router.post('/change-password', authMiddleware, async (req, res) => {
     }
 
     const newHash = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-    await query('UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [newHash, req.user.userId]);
+    await query(
+      'UPDATE users SET password_hash = ?, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [newHash, req.user.userId]
+    );
+    await query('DELETE FROM refresh_tokens WHERE user_id = ?', [req.user.userId]);
 
     res.json({ success: true, message: 'Password changed successfully' });
   } catch (error) {
@@ -376,7 +569,7 @@ router.get('/users', authMiddleware, requireRole('admin'), async (req, res) => {
 });
 
 // POST /api/auth/users (admin only)
-router.post('/users', authMiddleware, requireRole('admin'), async (req, res) => {
+router.post('/users', authMiddleware, requireRole('admin'), requirePlanLimit('users'), async (req, res) => {
   try {
     const { email, password, full_name, role, phone, permissions } = req.body;
     if (!email || !password || !full_name || !role) {
@@ -386,11 +579,18 @@ router.post('/users', authMiddleware, requireRole('admin'), async (req, res) => 
     const hash = await bcrypt.hash(password, 12);
     const permsJson = JSON.stringify(permissions || []);
     const result = await query(
-      'INSERT INTO users (email, password_hash, full_name, role, phone, created_by, permissions) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, email, full_name, role, permissions',
+      'INSERT INTO users (email, password_hash, full_name, role, phone, created_by, permissions) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [email.toLowerCase(), hash, full_name, role, phone, req.user.userId, permsJson]
     );
+    if (req.user.companyId) {
+      await syncUserDirectoryEntry(email.toLowerCase(), req.user.companyId, true);
+    }
+    const created = await query(
+      'SELECT id, email, full_name, role, permissions FROM users WHERE id = ?',
+      [result.insertId]
+    );
 
-    res.status(201).json({ success: true, data: result.rows[0], message: 'User created successfully' });
+    res.status(201).json({ success: true, data: created.rows[0], message: 'User created successfully' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'auth' });
     if (error.code === 'ER_DUP_ENTRY' || error.errno === 1062 || error.sqlState === '23000' || error.code === '23505' || error.code === 'SQLITE_CONSTRAINT_UNIQUE' || (error.message && (error.message.includes('Duplicate') || error.message.includes('UNIQUE')))) {
@@ -408,7 +608,7 @@ router.post('/forgot-password', async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const result = await query('SELECT * FROM users WHERE email = $1 AND is_active = 1', [cleanEmail]);
+    const result = await query('SELECT * FROM users WHERE email = ? AND is_active = 1', [cleanEmail]);
     if (result.rows.length === 0) {
       // Don't reveal that the user doesn't exist for security reasons
       return res.json({ success: true, message: 'If an account exists, a password reset email has been sent.' });
@@ -445,7 +645,7 @@ router.post('/forgot-password', async (req, res) => {
 
     // Persist token in DB
     await query(
-      'UPDATE users SET reset_token = $1, reset_token_expires = $2 WHERE id = $3',
+      'UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?',
       [hashedToken, expiresAt, user.id]
     );
 
@@ -475,7 +675,7 @@ router.get('/validate-reset-token/:token', async (req, res) => {
 
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
     const result = await query(
-      'SELECT id FROM users WHERE reset_token = $1 AND reset_token_expires > CURRENT_TIMESTAMP',
+      'SELECT id FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP',
       [hashedToken]
     );
 
@@ -504,7 +704,7 @@ router.post('/reset-password', async (req, res) => {
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
     
     const userResult = await query(
-      'SELECT id, password_hash FROM users WHERE reset_token = $1 AND reset_token_expires > CURRENT_TIMESTAMP',
+      'SELECT id, password_hash FROM users WHERE reset_token = ? AND reset_token_expires > CURRENT_TIMESTAMP',
       [hashedToken]
     );
 
@@ -523,14 +723,14 @@ router.post('/reset-password', async (req, res) => {
 
     const newHash = await bcrypt.hash(new_password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
     
-    // Update password and clear reset token
+    // Update password, clear reset token, and bump token_version to invalidate active JWTs
     await query(
-      'UPDATE users SET password_hash = $1, reset_token = NULL, reset_token_expires = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+      'UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires = NULL, token_version = token_version + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
       [newHash, user.id]
     );
 
     // Invalidate all existing sessions/refresh tokens for this user
-    await query('DELETE FROM refresh_tokens WHERE user_id = $1', [user.id]);
+    await query('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
 
     logger.info(`✅ Password successfully reset for user ID: ${user.id}`);
 
@@ -542,15 +742,21 @@ router.post('/reset-password', async (req, res) => {
   }
 });
 
-// ============================================================
 // SETUP ENDPOINTS - For first-time initialization
-// ============================================================
 
 // GET /api/auth/setup-status
 // Check if initial setup is complete (unauthenticated)
 router.get('/setup-status', async (req, res) => {
   try {
-    const result = await query('SELECT COUNT(*) as count FROM users WHERE role = $1', ['admin']);
+    if (isMultiTenantEnabled() && !req.tenant && !getTenantContext()) {
+      return res.json({
+        success: true,
+        setupComplete: true,
+        multiTenant: true,
+        message: 'Managed SaaS workspace provisioning enabled'
+      });
+    }
+    const result = await query('SELECT COUNT(*) as count FROM users WHERE role = ?', ['admin']);
     const adminCount = result.rows[0].count;
 
     res.json({
@@ -569,13 +775,23 @@ router.get('/setup-status', async (req, res) => {
 });
 
 // POST /api/auth/setup-init
-// Initialize first admin account (unauthenticated, one-time use)
-router.post('/setup-init', async (req, res) => {
+// Initialize first admin account atomically (one-time use, protected by MySQL advisory lock + optional/prod-required nonce)
+router.post('/setup-init', setupLimiter, async (req, res) => {
+  let conn = null;
+  let lockAcquired = false;
+  let newAdminId = null;
+
   try {
+    if (isMultiTenantEnabled() && !req.tenant && !getTenantContext()) {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'SETUP_DISABLED_IN_SAAS',
+        message: 'Use company sign-up to provision a new workspace in SaaS mode.'
+      });
+    }
     const { email, password, full_name, seed_test_data } = req.body;
 
-    // Validation
-    if (!email || !password) {
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       return res.status(400).json({
         success: false,
         errorCode: ERROR_CODES.MISSING_FIELDS,
@@ -600,9 +816,40 @@ router.post('/setup-init', async (req, res) => {
       });
     }
 
-    // Security guard: refuse if admin already exists
-    const adminCheck = await query('SELECT COUNT(*) as count FROM users WHERE role = $1', ['admin']);
-    if (adminCheck.rows[0].count > 0) {
+    const pool = dbConnection.pool;
+    if (!pool) {
+      return res.status(503).json({
+        success: false,
+        errorCode: ERROR_CODES.DATABASE_ERROR,
+        message: 'Database not ready'
+      });
+    }
+
+    const activeTenant = req.tenant || getTenantContext();
+    const lockName = activeTenant?.dbName
+      ? `security_firm_setup_${activeTenant.dbName}`.slice(0, 64)
+      : 'security_firm_setup_init';
+
+    conn = await pool.getConnection();
+    const [lockRows] = await conn.query('SELECT GET_LOCK(?, 10) AS acquired', [lockName]);
+    lockAcquired = lockRows[0]?.acquired === 1;
+    if (!lockAcquired) {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'SETUP_IN_PROGRESS',
+        message: 'Initial setup is already in progress. Please retry shortly.'
+      });
+    }
+
+    await conn.beginTransaction();
+
+    // Check inside the lock so concurrent setup requests cannot race
+    const [adminRows] = await conn.execute(
+      'SELECT COUNT(*) AS count FROM users WHERE role = ?',
+      ['admin']
+    );
+    if (Number(adminRows[0]?.count || 0) > 0) {
+      await conn.rollback();
       return res.status(400).json({
         success: false,
         errorCode: 'ADMIN_EXISTS',
@@ -610,47 +857,71 @@ router.post('/setup-init', async (req, res) => {
       });
     }
 
-    // Hash password and create admin
-    const hash = bcrypt.hashSync(password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
-
-    const insertResult = await query(`
-      INSERT INTO users (email, password_hash, full_name, role, is_active, created_at)
-      VALUES ($1, $2, $3, $4, 1, CURRENT_TIMESTAMP)
-    `, [
-      email.toLowerCase().trim(),
-      hash,
-      full_name || 'Administrator',
-      'admin'
-    ]);
-
-    const newAdminId = insertResult.insertId;
-
-    logger.info(`✅ Admin account created during setup: ${email}`);
-
-    // Seed test data if user opted in
-    if (seed_test_data) {
-      try {
-        await seedTestData(newAdminId);
-        logger.info('✅ Test data seeded during setup');
-      } catch (seedErr) {
-        logger.warn('⚠️ Test data seeding failed (non-critical):', seedErr.message);
-      }
+    if (!isValidSetupNonce(req)) {
+      await conn.rollback();
+      return res.status(403).json({
+        success: false,
+        errorCode: 'INVALID_SETUP_NONCE',
+        message: 'Valid setup nonce is required for initial admin creation.'
+      });
     }
 
-    res.json({
-      success: true,
-      message: 'Admin account created successfully. You can now login.'
-    });
+    const hash = await bcrypt.hash(password, parseInt(process.env.BCRYPT_ROUNDS) || 12);
+    const [insertResult] = await conn.execute(
+      `INSERT INTO users (email, password_hash, full_name, role, is_active, token_version, created_at)
+       VALUES (?, ?, ?, ?, 1, 0, CURRENT_TIMESTAMP)`,
+      [
+        email.toLowerCase().trim(),
+        hash,
+        typeof full_name === 'string' && full_name.trim() ? full_name.trim() : 'Administrator',
+        'admin'
+      ]
+    );
 
+    newAdminId = insertResult.insertId;
+    await conn.commit();
+    if (activeTenant?.companyId) {
+      await syncUserDirectoryEntry(email.toLowerCase().trim(), activeTenant.companyId, true);
+    }
+    logger.info(`Admin account created during setup: ${email}`);
   } catch (err) {
+    if (conn) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     logError(err, req, { feature: 'setup' });
     logger.error('Setup init error:', err);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       errorCode: ERROR_CODES.INTERNAL_SERVER_ERROR,
       message: 'Failed to create admin account'
     });
+  } finally {
+    if (conn) {
+      if (lockAcquired) {
+        const activeTenant = req.tenant || getTenantContext();
+        const lockName = activeTenant?.dbName
+          ? `security_firm_setup_${activeTenant.dbName}`.slice(0, 64)
+          : 'security_firm_setup_init';
+        try { await conn.query('SELECT RELEASE_LOCK(?)', [lockName]); } catch (_) {}
+      }
+      conn.release();
+    }
   }
+
+  // Optional seed runs separately after releasing the setup lock
+  if (req.body?.seed_test_data && newAdminId) {
+    try {
+      await seedTestData(newAdminId);
+      logger.info('Test data seeded during setup');
+    } catch (seedErr) {
+      logger.warn('Test data seeding failed (non-critical):', seedErr.message);
+    }
+  }
+
+  return res.json({
+    success: true,
+    message: 'Admin account created successfully. You can now login.'
+  });
 });
 
 // Helper: Seed test data (clients)
@@ -685,7 +956,7 @@ async function seedTestData(adminId = 1) {
       await query(`
         INSERT INTO clients (name, address, city, state, postal_code, email, phone, contact_person,
           contract_start_date, monthly_rate, billing_cycle, is_active, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `, [
         client.name,
         '123, Ahmedabad',

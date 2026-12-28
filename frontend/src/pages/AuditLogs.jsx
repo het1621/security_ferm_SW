@@ -103,7 +103,7 @@ export default function AuditLogs() {
       document.body.appendChild(link);
       link.click();
       link.remove();
-    } catch (err) {
+    } catch {
       setError('Failed to export logs');
     }
   };

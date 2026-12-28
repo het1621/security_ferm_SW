@@ -7,7 +7,7 @@
 -- 1. Employee Tax Declarations (Section 80C, 80D, HRA, etc.)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS employee_tax_declarations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL,
   financial_year VARCHAR(9) NOT NULL,
 
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS employee_tax_declarations (
 -- 2. Tax Computation Log (monthly TDS snapshots)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS tax_computation_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL,
   payroll_month VARCHAR(7) NOT NULL,
   financial_year VARCHAR(9) NOT NULL,
@@ -99,21 +99,21 @@ CREATE TABLE IF NOT EXISTS tax_computation_log (
 -- 3. Professional Tax State Rates
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS professional_tax_rates (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   state VARCHAR(50) NOT NULL,
   min_salary DECIMAL(10,2) NOT NULL DEFAULT 0,
   max_salary DECIMAL(10,2),
   monthly_tax DECIMAL(10,2) NOT NULL DEFAULT 0,
   is_active BOOLEAN DEFAULT 1,
-  effective_from DATE DEFAULT CURRENT_DATE
+  effective_from DATE DEFAULT (CURDATE())
 );
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 4. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_tax_decl_emp_fy ON employee_tax_declarations(employee_id, financial_year);
-CREATE INDEX IF NOT EXISTS idx_tax_log_emp_month ON tax_computation_log(employee_id, payroll_month);
-CREATE INDEX IF NOT EXISTS idx_pt_rates_state ON professional_tax_rates(state);
+CREATE INDEX idx_tax_decl_emp_fy ON employee_tax_declarations(employee_id, financial_year);
+CREATE INDEX idx_tax_log_emp_month ON tax_computation_log(employee_id, payroll_month);
+CREATE INDEX idx_pt_rates_state ON professional_tax_rates(state);
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 5. Add tax regime preference to employees table
@@ -124,7 +124,7 @@ ALTER TABLE employees ADD COLUMN state VARCHAR(50) DEFAULT 'Gujarat';
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 6. Seed Professional Tax Rates (Gujarat + Key States)
 -- ═══════════════════════════════════════════════════════════════════════════
-INSERT OR IGNORE INTO professional_tax_rates (state, min_salary, max_salary, monthly_tax) VALUES
+INSERT IGNORE INTO professional_tax_rates (state, min_salary, max_salary, monthly_tax) VALUES
   ('Gujarat', 0, 5999, 0),
   ('Gujarat', 6000, 8999, 80),
   ('Gujarat', 9000, 11999, 150),

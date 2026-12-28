@@ -26,10 +26,16 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   const jurisdictionCity = getStr(agencySettings?.jurisdiction_city, 'Ahmedabad');
 
   if (agencySettings?.agency_logo_url) {
+    const { getTenantPublicDir, resolveSafePath } = require('./fileStorage');
+    const { isMultiTenantEnabled } = require('../tenancy/tenantContext');
     const logoName = path.basename(agencySettings.agency_logo_url);
-    const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-    const logoPath = path.join(uploadDir, logoName);
-    if (fs.existsSync(logoPath)) {
+    const logosDir = getTenantPublicDir('logos');
+    let logoPath = resolveSafePath(logosDir, logoName);
+    if ((!logoPath || !fs.existsSync(logoPath)) && !isMultiTenantEnabled()) {
+      const legacyDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
+      logoPath = resolveSafePath(legacyDir, logoName);
+    }
+    if (logoPath && fs.existsSync(logoPath)) {
       try {
         doc.image(logoPath, startX, 35, { fit: [80, 50], align: 'left', valign: 'top' });
       } catch(e) {
@@ -38,7 +44,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
     }
   }
 
-  // --- Header ---
+  // Header
   doc.font('Times-Bold').fontSize(22).fillColor('#000000').text(agencyName, startX, 40, { align: 'center' });
   doc.font('Helvetica').fontSize(9).text(`Office Address:- ${agencyAddress.replace(/\n/g, ', ')}`, startX, doc.y + 2, { align: 'center' });
   doc.text(`MOBILE NO. ${agencyPhone}`, startX, doc.y + 2, { align: 'center' });
@@ -46,7 +52,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   doc.font('Helvetica-Bold').fontSize(11).text(`GST NO. ${agencyGst}`, startX, doc.y + 4, { align: 'center' });
   doc.text(`PAN NO. ${agencyPan}`, startX, doc.y + 2, { align: 'center' });
 
-  // --- Top Grid ---
+  // Top Grid
   const gridTop = doc.y + 15;
   doc.lineWidth(1).strokeColor('#000000');
   
@@ -65,7 +71,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   doc.moveTo(startX, gridTop + 45).lineTo(endX, gridTop + 45).stroke();
   doc.moveTo(startX, gridTop + 80).lineTo(endX, gridTop + 80).stroke();
   
-  // -- Left side texts --
+  // Left side texts
   // Row 1: PARTY NAME
   doc.font('Helvetica-Bold').fontSize(10).text('PARTY NAME', startX + 5, gridTop + 5);
   
@@ -80,7 +86,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   const clientPan = client.gst_number && client.gst_number.length >= 10 ? client.gst_number.substring(2, 12) : 'N/A';
   doc.text(`PAN NO. ${clientPan}`, startX + 5, gridTop + 97);
 
-  // -- Right side texts --
+  // Right side texts
   // Row 1
   doc.font('Helvetica-Bold').fontSize(11).text('INVOICE BILL', splitX + 5, gridTop + 5, { width: endX - splitX - 10, align: 'center' });
   
@@ -94,7 +100,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   const invDate = new Date(invoice.invoice_date);
   doc.text(`BILL DATE:- ${invDate.getDate().toString().padStart(2, '0')}-${(invDate.getMonth()+1).toString().padStart(2, '0')}-${invDate.getFullYear()}`, splitX + 5, gridTop + 90);
 
-  // --- Items Table ---
+  // Items Table
   const tableTop = gridTop + gridHeight;
   
   // Define columns
@@ -195,7 +201,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   doc.text(totalAmount.toFixed(2), currX - 5, dataY, { width: cols[7].w, align: 'right' });
 
 
-  // --- Bottom Section (Totals and Bank Details) ---
+  // Bottom Section (Totals and Bank Details)
   const bottomTop = tableTop + 30 + rowH;
   const bottomH = 100;
   doc.rect(startX, bottomTop, tableWidth, bottomH).stroke();
@@ -275,7 +281,7 @@ function generateInvoicePDF(invoice, client, agencySettings, dataCallback, endCa
   doc.text(finalAmt.toFixed(2), bottomSplitX, bottomTop + 85, { width: totalW - 5, align: 'right' });
   doc.moveTo(endX - 70, bottomTop + 80).lineTo(endX - 70, bottomTop + 100).stroke();
 
-  // --- Footer / Signatures ---
+  // Footer / Signatures
   const footerTop = bottomTop + bottomH + 5;
   doc.font('Helvetica-Bold').fontSize(8).text(`Note:- Subject to ${jurisdictionCity} Jurisdiction Only.`, startX + 5, footerTop);
   doc.text('SERVICE', startX + 5, footerTop + 12);

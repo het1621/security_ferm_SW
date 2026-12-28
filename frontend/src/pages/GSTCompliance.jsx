@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { FileText, Settings, Layers, Download, Eye, X, Plus, Zap, ChevronRight } from 'lucide-react';
+import { FileText, Settings, Layers, Download, Eye, X, Plus, Zap } from 'lucide-react';
 import api from '../services/api';
 import TableSkeleton from '../components/TableSkeleton';
 
@@ -67,7 +67,7 @@ export default function GSTCompliance() {
     return isNaN(n) ? '₹0.00' : `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`; 
   };
 
-  // ─── Generate Returns ──────────────────────────────────────────────────────
+  // Generate Returns
   const generateReturn = (type) => {
     setReturnModal({ open: true, type, period: prevMonth });
   };
@@ -89,7 +89,7 @@ export default function GSTCompliance() {
       const res = await api.post(endpoint, { return_period: returnModal.period });
       setSuccessMsg(`${returnModal.type} generated! ${res.data.data?.summary?.total_invoices || 0} invoices processed.`);
       setReturnModal({ open: false, type: 'GSTR1', period: prevMonth });
-      try { await fetchFilings(); } catch (err) { setErrorMsg('Failed to refresh filings'); }
+      try { await fetchFilings(); } catch { setErrorMsg('Failed to refresh filings'); }
     } catch (err) {
       setErrorMsg(err.message || 'Generation failed');
     } finally {
@@ -148,7 +148,7 @@ export default function GSTCompliance() {
       document.body.appendChild(link);
       link.click();
       link.parentNode.removeChild(link);
-    } catch (err) {
+    } catch {
       setErrorMsg('Failed to download filing');
     }
   };
@@ -170,7 +170,7 @@ export default function GSTCompliance() {
     try {
       const obj = typeof jsonData === 'string' ? JSON.parse(jsonData) : jsonData;
       return JSON.stringify(obj, null, 2);
-    } catch (e) {
+    } catch {
       return 'Invalid JSON Data';
     }
   };

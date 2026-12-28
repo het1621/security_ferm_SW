@@ -19,7 +19,7 @@ async function logAudit(req, tableName, recordId, action, description, oldValues
     
     await query(
       `INSERT INTO audit_logs (table_name, record_id, action, old_values, new_values, user_id, ip_address, description)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         tableName,
         recordId,

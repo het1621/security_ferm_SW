@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 export default function TaxReports() {
   const [activeTab, setActiveTab] = useState('gst-clients'); // 'gst-clients', 'gst-vendors', 'tds'
   const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
+  const [, setExporting] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState([]);
   

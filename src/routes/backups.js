@@ -32,19 +32,20 @@ const backupRateLimits = new Map();
 // POST /api/backups/create
 router.post('/create', async (req, res) => {
   try {
-    // BK-C4: Rate limiting
+    // BK-C4: Rate limiting scoped per tenant + user
     const userId = req.user?.userId || req.ip;
-    const lastBackup = backupRateLimits.get(userId);
+    const rateKey = `${req.user?.companyId || 'default'}:${userId}`;
+    const lastBackup = backupRateLimits.get(rateKey);
     if (lastBackup && Date.now() - lastBackup < 5 * 60 * 1000) {
       return res.status(429).json({ success: false, message: 'Backup rate limit exceeded. Try again in 5 minutes.' });
     }
-    backupRateLimits.set(userId, Date.now());
+    backupRateLimits.set(rateKey, Date.now());
 
     const backupPath = await backupService.createBackup();
     
     // BK-H5: Audit log
     logger.info(`Manual backup created by ${userId}`);
-    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES ($1, $2, $3, $4, $5)`,
+    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES (?, ?, ?, ?, ?)`,
       [userId || null, 'create', 'backups', 'Manual backup created', req.ip]);
 
     // BK-C3: Return only filename
@@ -64,15 +65,16 @@ router.get('/download/:filename', async (req, res) => {
   try {
     const { filename } = req.params;
     
-    // BK-H3: File extension validation
-    const ALLOWED_EXTS = ['.zip'];
+    // BK-H3: File extension validation (encrypted .enc backups and legacy .zip archives)
+    const ALLOWED_EXTS = ['.enc', '.zip'];
     if (!ALLOWED_EXTS.includes(path.extname(filename).toLowerCase())) {
       return res.status(400).json({ success: false, message: 'Invalid file type' });
     }
 
-    // BK-C1: Safe path resolution
-    const resolved = path.resolve(backupService.BACKUPS_DIR, filename);
-    if (!resolved.startsWith(path.resolve(backupService.BACKUPS_DIR) + path.sep)) {
+    // BK-C1: Safe path resolution scoped strictly to active tenant backup directory
+    const tenantBackupsDir = backupService.getBackupsDir();
+    const resolved = path.resolve(tenantBackupsDir, filename);
+    if (!resolved.startsWith(path.resolve(tenantBackupsDir) + path.sep)) {
       return res.status(400).json({ success: false, message: 'Invalid filename path' });
     }
 
@@ -94,7 +96,7 @@ router.get('/download/:filename', async (req, res) => {
     // BK-H5: Audit log
     const userId = req.user?.userId || req.ip;
     logger.info(`Backup downloaded by ${userId}: ${filename}`);
-    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES ($1, $2, $3, $4, $5)`,
+    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES (?, ?, ?, ?, ?)`,
       [userId || null, 'export', 'backups', `Downloaded backup: ${filename}`, req.ip]);
 
     // BK-L3: Sanitise Content-Disposition
@@ -115,14 +117,15 @@ router.delete('/purge-old', async (req, res) => {
   try {
     if (req.query.confirm !== 'true') return res.status(400).json({ success: false, message: 'Confirm required' });
     
-    const files = await fs.promises.readdir(backupService.BACKUPS_DIR);
+    const tenantBackupsDir = backupService.getBackupsDir();
+    const files = await fs.promises.readdir(tenantBackupsDir);
     const now = Date.now();
     const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
     let deletedCount = 0;
 
     for (const file of files) {
-      if (file.startsWith('backup-') && file.endsWith('.zip')) {
-        const filePath = path.join(backupService.BACKUPS_DIR, file);
+      if (file.startsWith('backup-') && (file.endsWith('.enc') || file.endsWith('.zip'))) {
+        const filePath = path.join(tenantBackupsDir, file);
         const stats = await fs.promises.stat(filePath);
         if (now - stats.mtimeMs > thirtyDaysMs) {
           await fs.promises.unlink(filePath);
@@ -133,7 +136,7 @@ router.delete('/purge-old', async (req, res) => {
     
     // Audit log
     const userId = req.user?.userId || req.ip;
-    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES ($1, $2, $3, $4, $5)`,
+    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES (?, ?, ?, ?, ?)`,
       [userId || null, 'delete', 'backups', `Purged ${deletedCount} old backup(s)`, req.ip]);
 
     res.json({ success: true, message: `Purged ${deletedCount} old backups.` });
@@ -148,8 +151,9 @@ router.delete('/:filename', async (req, res) => {
   try {
     const { filename } = req.params;
     
-    const resolved = path.resolve(backupService.BACKUPS_DIR, filename);
-    if (!resolved.startsWith(path.resolve(backupService.BACKUPS_DIR) + path.sep)) {
+    const tenantBackupsDir = backupService.getBackupsDir();
+    const resolved = path.resolve(tenantBackupsDir, filename);
+    if (!resolved.startsWith(path.resolve(tenantBackupsDir) + path.sep)) {
       return res.status(400).json({ success: false, message: 'Invalid filename' });
     }
 
@@ -162,7 +166,7 @@ router.delete('/:filename', async (req, res) => {
     await fs.promises.unlink(resolved);
     
     const userId = req.user?.userId || req.ip;
-    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES ($1, $2, $3, $4, $5)`,
+    await query(`INSERT INTO audit_logs (user_id, action, table_name, description, ip_address) VALUES (?, ?, ?, ?, ?)`,
       [userId || null, 'delete', 'backups', `Deleted backup: ${filename}`, req.ip]);
 
     res.json({ success: true, message: 'Backup deleted successfully' });

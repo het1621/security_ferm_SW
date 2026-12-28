@@ -6,188 +6,72 @@
  * and component-level breakdowns.
  */
 
-const { query } = require('../../database/connection');
-const { add, subtract, multiply, divide, percentage, toDecimal, sum } = require('../utils/decimalMath');
-const { daysInMonth } = require('../utils/dateCalculator');
-const Decimal = require('decimal.js');
+const { query, withTransaction } = require('../../database/connection');
+const {
+  calculatePayrollForEmployee,
+  getAttendanceDaysWorked,
+  parsePayrollMonth,
+} = require('./payrollCalculator');
 const logger = require('../../utils/logger');
 
 class SalarySlipService {
 
   /**
-   * Generate a salary slip for a single employee for a given month.
+   * Generate a salary slip using the single canonical payroll calculator.
    */
   async generate(employeeId, payrollMonth, daysWorked, userId) {
-    // Check for duplicate
+    const period = parsePayrollMonth(payrollMonth);
+
     const existing = await query(
-      `SELECT id FROM salary_slips WHERE employee_id = $1 AND payroll_month = $2`,
-      [employeeId, payrollMonth]
+      'SELECT id FROM salary_slips WHERE employee_id = ? AND payroll_month = ?',
+      [employeeId, period.ym]
     );
     if (existing.rows.length > 0) {
-      throw new Error(`Salary slip already exists for employee #${employeeId} for ${payrollMonth}`);
+      throw new Error(`Salary slip already exists for employee #${employeeId} for ${period.ym}`);
     }
 
-    // Get employee with salary structure
-    const empResult = await query(
-      `SELECT e.*, ss.id as struct_id, ss.base_salary, ss.dearness_allowance, 
-              ss.house_rent_allowance, ss.other_allowances, ss.pf_percentage, 
-              ss.esi_applicable, ss.income_tax_applicable, ss.name as structure_name
-       FROM employees e
-       LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE e.id = $1 AND e.is_active = 1`,
-      [employeeId]
-    );
+    const { employee: emp, breakdown } = await calculatePayrollForEmployee(employeeId, period.ym, daysWorked);
 
-    if (empResult.rows.length === 0) throw new Error('Employee not found or inactive');
-    const emp = empResult.rows[0];
-    if (!emp.base_salary) throw new Error(`No salary structure assigned to ${emp.full_name}`);
-
-    // Parse month
-    const [year, month] = payrollMonth.split('-').map(Number);
-    const totalDays = daysInMonth(month, year);
-    const effectiveDays = daysWorked !== undefined ? daysWorked : totalDays;
-    const absentDays = Math.max(0, totalDays - effectiveDays);
-    const ratio = new Decimal(effectiveDays).dividedBy(totalDays);
-
-    // ─── Calculate Earnings ───────────────────────────────────────────────────
-    const earnings = [];
-    const D = (v) => new Decimal(v || 0);
-
-    const baseSalary = D(emp.base_salary).times(ratio).toDecimalPlaces(2);
-    earnings.push({ code: 'BASIC', name: 'Basic Salary', amount: parseFloat(baseSalary.toString()), order: 1 });
-
-    const hra = D(emp.house_rent_allowance).times(ratio).toDecimalPlaces(2);
-    if (hra.greaterThan(0)) {
-      earnings.push({ code: 'HRA', name: 'House Rent Allowance', amount: parseFloat(hra.toString()), order: 2 });
-    }
-
-    const da = D(emp.dearness_allowance).times(ratio).toDecimalPlaces(2);
-    if (da.greaterThan(0)) {
-      earnings.push({ code: 'DA', name: 'Dearness Allowance', amount: parseFloat(da.toString()), order: 3 });
-    }
-
-    // Fetch unsettled ledger additions
-    const ledgerResult = await query(
-      `SELECT * FROM employee_ledger WHERE employee_id = $1 AND payroll_id IS NULL`,
-      [employeeId]
-    );
-    let customAdditions = D(0);
-    let customDeductions = D(0);
-    for (const adj of ledgerResult.rows) {
-      if (adj.type === 'addition') customAdditions = customAdditions.plus(adj.amount);
-      if (adj.type === 'deduction') customDeductions = customDeductions.plus(adj.amount);
-    }
-
-    const otherAllow = D(emp.other_allowances).times(ratio).plus(customAdditions).toDecimalPlaces(2);
-    if (otherAllow.greaterThan(0)) {
-      earnings.push({ code: 'SPECIAL', name: 'Special / Other Allowances', amount: parseFloat(otherAllow.toString()), order: 4 });
-    }
-
-    const totalEarnings = earnings.reduce((sum, e) => sum.plus(e.amount), D(0)).toDecimalPlaces(2);
-    const grossSalary = totalEarnings;
-
-    // ─── Calculate Deductions ─────────────────────────────────────────────────
-    const deductions = [];
-
-    // PF (Employee share): on basic salary
-    const pfAmount = baseSalary.times(D(emp.pf_percentage || 12)).dividedBy(100).toDecimalPlaces(2);
-    if (pfAmount.greaterThan(0)) {
-      deductions.push({ code: 'PF_EE', name: 'Provident Fund (Employee)', amount: parseFloat(pfAmount.toString()), order: 10 });
-    }
-
-    // ESI: 0.75% of gross (applicable if gross ≤ 21,000)
-    if (emp.esi_applicable) {
-      const monthlyGross = D(emp.base_salary).plus(emp.house_rent_allowance).plus(emp.dearness_allowance).plus(emp.other_allowances);
-      if (monthlyGross.lessThanOrEqualTo(21000)) {
-        const esiAmount = grossSalary.times(0.0075).toDecimalPlaces(2);
-        if (esiAmount.greaterThan(0)) {
-          deductions.push({ code: 'ESI_EE', name: 'ESI (Employee)', amount: parseFloat(esiAmount.toString()), order: 11 });
-        }
-      }
-    }
-
-    // TDS (monthly income tax) — basic slab calculation (New Regime FY 2025-26)
-    if (emp.income_tax_applicable) {
-      const standardDeduction = D(75000);
-      const annualizedGross = grossSalary.times(12).minus(standardDeduction);
-      const taxableIncome = annualizedGross.greaterThan(0) ? annualizedGross : D(0);
-      let annualTax = D(0);
-
-      if (taxableIncome.greaterThan(1500000)) {
-        annualTax = taxableIncome.minus(1500000).times(0.3).plus(150000);
-      } else if (taxableIncome.greaterThan(1200000)) {
-        annualTax = taxableIncome.minus(1200000).times(0.2).plus(90000);
-      } else if (taxableIncome.greaterThan(900000)) {
-        annualTax = taxableIncome.minus(900000).times(0.15).plus(45000);
-      } else if (taxableIncome.greaterThan(600000)) {
-        annualTax = taxableIncome.minus(600000).times(0.1).plus(15000);
-      } else if (taxableIncome.greaterThan(300000)) {
-        annualTax = taxableIncome.minus(300000).times(0.05);
-      }
-
-      // Section 87A Rebate
-      if (annualizedGross.lessThanOrEqualTo(1200000)) {
-        annualTax = D(0);
-      }
-
-      const monthlyTDS = annualTax.dividedBy(12).toDecimalPlaces(2);
-      if (monthlyTDS.greaterThan(0)) {
-        deductions.push({ code: 'TDS', name: 'Tax Deducted at Source', amount: parseFloat(monthlyTDS.toString()), order: 13 });
-      }
-    }
-
-    // Custom deductions from ledger
-    if (customDeductions.greaterThan(0)) {
-      deductions.push({ code: 'ADV', name: 'Ledger Deductions / Advances', amount: parseFloat(customDeductions.toString()), order: 15 });
-    }
-
-    const totalDeductions = deductions.reduce((sum, d) => sum.plus(d.amount), D(0)).toDecimalPlaces(2);
-    const netSalary = grossSalary.minus(totalDeductions).toDecimalPlaces(2);
-
-    if (netSalary.lessThan(0)) {
-      throw new Error(`Deductions (₹${totalDeductions}) exceed Gross (₹${grossSalary}). Cannot generate negative net pay.`);
-    }
-
-    // ─── Insert Salary Slip ───────────────────────────────────────────────────
-    const slipResult = await query(
-      `INSERT INTO salary_slips 
-        (employee_id, payroll_month, salary_structure_id, days_in_month, days_worked, days_absent,
-         total_earnings, total_deductions, net_salary, status, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'draft', $10)`,
-      [
-        employeeId, payrollMonth, emp.struct_id, totalDays, effectiveDays, absentDays,
-        parseFloat(totalEarnings.toString()),
-        parseFloat(totalDeductions.toString()),
-        parseFloat(netSalary.toString()),
-        userId,
-      ]
-    );
-
-    const slipId = slipResult.lastInsertRowid;
-
-    // ─── Insert Component Breakdown ───────────────────────────────────────────
-    for (const e of earnings) {
-      await query(
-        `INSERT INTO salary_slip_components (salary_slip_id, component_code, component_name, type, amount, display_order)
-         VALUES ($1, $2, $3, 'earning', $4, $5)`,
-        [slipId, e.code, e.name, e.amount, e.order]
+    const slipId = await withTransaction(async (tx) => {
+      const slipResult = await tx.query(
+        `INSERT INTO salary_slips
+          (employee_id, payroll_month, salary_structure_id, days_in_month, days_worked, days_absent,
+           total_earnings, total_deductions, net_salary, status, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
+        [
+          employeeId, period.ym, emp.struct_id, breakdown.days_in_month,
+          breakdown.days_worked, breakdown.days_absent,
+          breakdown.gross_salary, breakdown.total_deductions, breakdown.net_salary,
+          userId,
+        ]
       );
-    }
-    for (const d of deductions) {
-      await query(
-        `INSERT INTO salary_slip_components (salary_slip_id, component_code, component_name, type, amount, display_order)
-         VALUES ($1, $2, $3, 'deduction', $4, $5)`,
-        [slipId, d.code, d.name, d.amount, d.order]
-      );
-    }
+      const newSlipId = slipResult.insertId;
+
+      for (const e of breakdown.earnings) {
+        await tx.query(
+          `INSERT INTO salary_slip_components (salary_slip_id, component_code, component_name, type, amount, display_order)
+           VALUES (?, ?, ?, 'earning', ?, ?)`,
+          [newSlipId, e.code, e.name, e.amount, e.order]
+        );
+      }
+      for (const d of breakdown.deductions) {
+        await tx.query(
+          `INSERT INTO salary_slip_components (salary_slip_id, component_code, component_name, type, amount, display_order)
+           VALUES (?, ?, ?, 'deduction', ?, ?)`,
+          [newSlipId, d.code, d.name, d.amount, d.order]
+        );
+      }
+      return newSlipId;
+    });
 
     return this.findById(slipId);
   }
 
   /**
-   * Batch generate salary slips for all active employees.
+   * Batch generate salary slips for all active employees using attendance-fed days.
    */
   async batchGenerate(payrollMonth, userId) {
+    const period = parsePayrollMonth(payrollMonth);
     const employees = await query(
       `SELECT e.id, e.full_name, e.salary_structure_id
        FROM employees e
@@ -199,28 +83,16 @@ class SalarySlipService {
 
     for (const emp of employees.rows) {
       try {
-        // Check existing
         const existing = await query(
-          `SELECT id FROM salary_slips WHERE employee_id = $1 AND payroll_month = $2`,
-          [emp.id, payrollMonth]
+          'SELECT id FROM salary_slips WHERE employee_id = ? AND payroll_month = ?',
+          [emp.id, period.ym]
         );
         if (existing.rows.length > 0) { skipped++; continue; }
 
-        // Get attendance for days worked
-        const [year, month] = payrollMonth.split('-').map(Number);
-        const monthStart = `${payrollMonth}-01`;
-        const totalDays = daysInMonth(month, year);
-        const monthEnd = `${payrollMonth}-${String(totalDays).padStart(2, '0')}`;
+        const attendanceDays = await getAttendanceDaysWorked(emp.id, period.ym);
+        const daysWorked = attendanceDays !== null ? attendanceDays : period.daysInMonth;
 
-        const attendanceResult = await query(
-          `SELECT COUNT(*) as count FROM attendance 
-           WHERE employee_id = $1 AND attendance_date >= $2 AND attendance_date <= $3 
-             AND status IN ('present', 'half_day')`,
-          [emp.id, monthStart, monthEnd]
-        );
-        const daysWorked = parseInt(attendanceResult.rows[0].count) || totalDays;
-
-        const slip = await this.generate(emp.id, payrollMonth, daysWorked, userId);
+        const slip = await this.generate(emp.id, period.ym, daysWorked, userId);
         results.push({ employee: emp.full_name, status: 'generated', slip_id: slip.id });
         generated++;
       } catch (err) {
@@ -246,7 +118,7 @@ class SalarySlipService {
        JOIN employees e ON ss.employee_id = e.id
        LEFT JOIN salary_structures st ON ss.salary_structure_id = st.id
        LEFT JOIN users u ON ss.approved_by = u.id
-       WHERE ss.id = $1`,
+       WHERE ss.id = ?`,
       [id]
     );
     if (result.rows.length === 0) return null;
@@ -255,7 +127,7 @@ class SalarySlipService {
 
     // Fetch components
     const comps = await query(
-      `SELECT * FROM salary_slip_components WHERE salary_slip_id = $1 ORDER BY display_order`,
+      `SELECT * FROM salary_slip_components WHERE salary_slip_id = ? ORDER BY display_order`,
       [id]
     );
     slip.earnings = comps.rows.filter(c => c.type === 'earning');
@@ -270,16 +142,15 @@ class SalarySlipService {
   async findAll(filters = {}) {
     const { employee_id, payroll_month, status, page = 1, limit = 50 } = filters;
 
-    let conditions = [];
-    let params = [];
-    let pc = 1;
+    const conditions = [];
+    const params = [];
 
-    if (employee_id) { conditions.push(`ss.employee_id = $${pc}`); params.push(employee_id); pc++; }
-    if (payroll_month) { conditions.push(`ss.payroll_month = $${pc}`); params.push(payroll_month); pc++; }
-    if (status) { conditions.push(`ss.status = $${pc}`); params.push(status); pc++; }
+    if (employee_id) { conditions.push('ss.employee_id = ?'); params.push(employee_id); }
+    if (payroll_month) { conditions.push('ss.payroll_month = ?'); params.push(payroll_month); }
+    if (status) { conditions.push('ss.status = ?'); params.push(status); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT ss.*, e.full_name as employee_name, e.employee_id as emp_code, e.designation,
@@ -289,8 +160,8 @@ class SalarySlipService {
        LEFT JOIN salary_structures st ON ss.salary_structure_id = st.id
        ${where}
        ORDER BY ss.payroll_month DESC, e.full_name ASC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(
@@ -323,7 +194,7 @@ class SalarySlipService {
     };
   }
 
-  // ─── Approval Workflow ────────────────────────────────────────────────────
+  // Approval Workflow
 
   /**
    * Submit slip for approval (draft → pending).
@@ -341,7 +212,7 @@ class SalarySlipService {
     if (slip.status !== 'pending') throw new Error('Only pending slips can be approved');
 
     await query(
-      `UPDATE salary_slips SET status = 'approved', approved_by = $1, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+      `UPDATE salary_slips SET status = 'approved', approved_by = ?, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [userId, id]
     );
     return this.findById(id);
@@ -352,8 +223,8 @@ class SalarySlipService {
    */
   async bulkApprove(payrollMonth, userId) {
     const result = await query(
-      `UPDATE salary_slips SET status = 'approved', approved_by = $1, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE payroll_month = $2 AND status = 'pending'`,
+      `UPDATE salary_slips SET status = 'approved', approved_by = ?, approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE payroll_month = ? AND status = 'pending'`,
       [userId, payrollMonth]
     );
     return { approved: result.rowCount, payroll_month: payrollMonth };
@@ -369,8 +240,8 @@ class SalarySlipService {
 
     await query(
       `UPDATE salary_slips SET status = 'paid', paid_at = CURRENT_TIMESTAMP, 
-       payment_method = $1, transaction_reference = $2, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3`,
+       payment_method = ?, transaction_reference = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
       [paymentDetails.payment_method || 'bank_transfer', paymentDetails.transaction_reference || null, id]
     );
     return this.findById(id);
@@ -385,13 +256,13 @@ class SalarySlipService {
     if (slip.status === 'paid') throw new Error('Cannot cancel a paid salary slip');
 
     await query(
-      `UPDATE salary_slips SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      `UPDATE salary_slips SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [id]
     );
     return this.findById(id);
   }
 
-  // ─── Private Helpers ──────────────────────────────────────────────────────
+  // Private Helpers
 
   async _transition(id, fromStatus, toStatus) {
     const slip = await this.findById(id);
@@ -399,7 +270,7 @@ class SalarySlipService {
     if (slip.status !== fromStatus) throw new Error(`Slip must be "${fromStatus}" to transition to "${toStatus}"`);
 
     await query(
-      `UPDATE salary_slips SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+      `UPDATE salary_slips SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [toStatus, id]
     );
     return this.findById(id);

@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { Outlet, Navigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import Topbar from './Topbar';
-import UpdateNotification from '../UpdateNotification';
 import { useAuth } from '../../context/AuthContext';
 
 export default function Layout() {
@@ -23,7 +22,6 @@ export default function Layout() {
 
   return (
     <div className="flex flex-col h-screen bg-slate-50 overflow-hidden selection:bg-teal-200 print:block print:h-auto print:overflow-visible print:bg-white">
-      <UpdateNotification />
       <div className="flex flex-1 min-h-0">
       <div className="print:hidden h-full flex flex-col">
         <Sidebar mobileMenuOpen={mobileMenuOpen} setMobileMenuOpen={setMobileMenuOpen} />

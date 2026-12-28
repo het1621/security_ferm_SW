@@ -8,43 +8,36 @@ const { logError } = require('../utils/errorLogger');
 router.use(authMiddleware);
 router.use(requirePermission('manage_bank_reconciliation'));
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/bank-reconciliation/:accountId — Get entries for reconciliation
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/:accountId', async (req, res) => {
   try {
     const { accountId } = req.params;
     const { from_date, to_date, show_reconciled } = req.query;
 
     // Verify account exists
-    const account = await query('SELECT * FROM bank_accounts WHERE id = $1', [accountId]);
+    const account = await query('SELECT * FROM bank_accounts WHERE id = ?', [accountId]);
     if (account.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Bank account not found' });
     }
 
-    // M1: Use named params array and rebuild query safely
-    const params = [accountId];
+    const params = [accountId, accountId, accountId, accountId, accountId, accountId];
     let dateFilter = '';
-    
+
     if (from_date) {
       params.push(from_date);
-      dateFilter += ` AND DATE(v.voucher_date) >= DATE($${params.length})`;
+      dateFilter += ' AND DATE(v.voucher_date) >= DATE(?)';
     }
     if (to_date) {
       params.push(to_date);
-      dateFilter += ` AND DATE(v.voucher_date) <= DATE($${params.length})`; // H8: Timezone cast
+      dateFilter += ' AND DATE(v.voucher_date) <= DATE(?)';
     }
 
-    // Get all posted vouchers for this bank account
-    // L5: DB compatibility: CASE WHEN works on SQLite, MySQL, PostgreSQL.
-    // C1: Fix CASE WHEN debit_account_id / credit_account_id parameters.
-    // H1: Simplify join logic to prevent duplicates.
     const vouchers = await query(`
       SELECT v.id, v.voucher_number as voucher_no, v.voucher_type, v.voucher_date, v.amount,
              v.party_name, v.narration, v.cheque_number, v.cheque_date, v.transaction_ref,
-             CASE WHEN v.debit_account_id = $1 THEN 'debit' ELSE 'credit' END as entry_type,
-             CASE WHEN v.debit_account_id = $1 THEN v.amount ELSE 0 END as debit_amount,
-             CASE WHEN v.credit_account_id = $1 THEN v.amount ELSE 0 END as credit_amount,
+             CASE WHEN v.debit_account_id = ? THEN 'debit' ELSE 'credit' END as entry_type,
+             CASE WHEN v.debit_account_id = ? THEN v.amount ELSE 0 END as debit_amount,
+             CASE WHEN v.credit_account_id = ? THEN v.amount ELSE 0 END as credit_amount,
              br.id as recon_id,
              br.is_reconciled,
              br.reconciliation_date,
@@ -52,33 +45,29 @@ router.get('/:accountId', async (req, res) => {
              br.bank_statement_ref,
              br.bank_amount
       FROM vouchers v
-      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = $1
-      WHERE (v.debit_account_id = $1 OR v.credit_account_id = $1)
+      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = ?
+      WHERE (v.debit_account_id = ? OR v.credit_account_id = ?)
         AND v.status = 'posted'
         ${dateFilter}
         ${show_reconciled !== 'true' ? 'AND (br.is_reconciled IS NULL OR br.is_reconciled = 0)' : ''}
       ORDER BY v.voucher_date ASC, v.created_at ASC
     `, params);
 
-    // Calculate balances
-    // M5: Check if opening balance is valid for as_on_date. For now we assume opening_balance is always start of FY/company.
     const openingBalance = account.rows[0].opening_balance || 0;
 
-    // Book balance = opening + all debits - all credits (up to to_date)
-    // H2: Use consistent to_date filtering
-    const bookParams = [accountId];
+    const bookParams = [accountId, accountId, accountId, accountId];
     let bookFilter = '';
     if (to_date) {
       bookParams.push(to_date);
-      bookFilter = `AND DATE(v.voucher_date) <= DATE($${bookParams.length})`;
+      bookFilter = 'AND DATE(v.voucher_date) <= DATE(?)';
     }
-    
+
     const allVouchers = await query(`
       SELECT
-        COALESCE(SUM(CASE WHEN v.debit_account_id = $1 THEN v.amount ELSE 0 END), 0) as total_debits,
-        COALESCE(SUM(CASE WHEN v.credit_account_id = $1 THEN v.amount ELSE 0 END), 0) as total_credits
+        COALESCE(SUM(CASE WHEN v.debit_account_id = ? THEN v.amount ELSE 0 END), 0) as total_debits,
+        COALESCE(SUM(CASE WHEN v.credit_account_id = ? THEN v.amount ELSE 0 END), 0) as total_credits
       FROM vouchers v
-      WHERE (v.debit_account_id = $1 OR v.credit_account_id = $1)
+      WHERE (v.debit_account_id = ? OR v.credit_account_id = ?)
         AND v.status = 'posted'
         ${bookFilter}
     `, bookParams);
@@ -117,9 +106,7 @@ router.get('/:accountId', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/bank-reconciliation/reconcile — Mark entries as reconciled
-// ─────────────────────────────────────────────────────────────────────────────
 router.post('/reconcile', async (req, res) => {
   try {
     const { entries } = req.body;
@@ -203,9 +190,7 @@ router.post('/reconcile', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/bank-reconciliation/unreconcile — Undo reconciliation
-// ─────────────────────────────────────────────────────────────────────────────
 router.post('/unreconcile', async (req, res) => {
   try {
     const { voucher_ids, bank_account_id } = req.body;
@@ -214,16 +199,14 @@ router.post('/unreconcile', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid request' });
     }
 
-    const placeholders = voucher_ids.map((_, i) => `$${i + 1}`).join(', ');
-    
-    // C3: Check permissions/who reconciled if we were to enforce strict audit. For now, allow but log unreconciled_by.
-    // M7: Log unreconciled_by
+    const placeholders = voucher_ids.map(() => '?').join(', ');
+
     await query(`
       UPDATE bank_reconciliation
       SET is_reconciled = 0, reconciled_at = NULL, reconciled_by = NULL,
-          unreconciled_by = $${voucher_ids.length + 2}, unreconciled_at = CURRENT_TIMESTAMP
-      WHERE voucher_id IN (${placeholders}) AND bank_account_id = $${voucher_ids.length + 1}
-    `, [...voucher_ids, bank_account_id, req.user.userId]);
+          unreconciled_by = ?, unreconciled_at = CURRENT_TIMESTAMP
+      WHERE voucher_id IN (${placeholders}) AND bank_account_id = ?
+    `, [req.user.userId, ...voucher_ids, bank_account_id]);
 
     res.json({ success: true, message: `${voucher_ids.length} entries unreconciled` });
   } catch (error) {
@@ -232,16 +215,14 @@ router.post('/unreconcile', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/bank-reconciliation/statement/:accountId — BRS Summary
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/statement/:accountId', async (req, res) => {
   try {
     const { accountId } = req.params;
     const { as_on_date } = req.query;
     const asOnDate = as_on_date || new Date().toISOString().split('T')[0];
 
-    const account = await query('SELECT * FROM bank_accounts WHERE id = $1', [accountId]);
+    const account = await query('SELECT * FROM bank_accounts WHERE id = ?', [accountId]);
     if (account.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Account not found' });
     }
@@ -249,45 +230,41 @@ router.get('/statement/:accountId', async (req, res) => {
     // Book balance
     const bookData = await query(`
       SELECT
-        COALESCE(SUM(CASE WHEN v.debit_account_id = $1 THEN v.amount ELSE 0 END), 0) as total_debits,
-        COALESCE(SUM(CASE WHEN v.credit_account_id = $1 THEN v.amount ELSE 0 END), 0) as total_credits
+        COALESCE(SUM(CASE WHEN v.debit_account_id = ? THEN v.amount ELSE 0 END), 0) as total_debits,
+        COALESCE(SUM(CASE WHEN v.credit_account_id = ? THEN v.amount ELSE 0 END), 0) as total_credits
       FROM vouchers v
-      WHERE (v.debit_account_id = $1 OR v.credit_account_id = $1)
+      WHERE (v.debit_account_id = ? OR v.credit_account_id = ?)
         AND v.status = 'posted'
-        AND v.voucher_date <= $2
-    `, [accountId, asOnDate]);
+        AND v.voucher_date <= ?
+    `, [accountId, accountId, accountId, accountId, asOnDate]);
 
     const bookBalance = (account.rows[0].opening_balance || 0) +
       (bookData.rows[0]?.total_debits || 0) -
       (bookData.rows[0]?.total_credits || 0);
 
-    // Deposits not yet cleared (debits in book, not reconciled in CURRENT period)
-    // H6: Include items not reconciled as of asOnDate
-    // L1: Limit added to prevent massive payloads. UI can be enhanced later for pagination.
     const depositsNotCleared = await query(`
       SELECT v.id, v.voucher_number as voucher_no, v.voucher_date, v.amount, v.narration, v.cheque_number
       FROM vouchers v
-      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = $1
-      WHERE v.debit_account_id = $1
+      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = ?
+      WHERE v.debit_account_id = ?
         AND v.status = 'posted'
-        AND DATE(v.voucher_date) <= DATE($2)
-        AND (br.is_reconciled IS NULL OR br.is_reconciled = 0 OR DATE(br.bank_statement_date) > DATE($2))
+        AND DATE(v.voucher_date) <= DATE(?)
+        AND (br.is_reconciled IS NULL OR br.is_reconciled = 0 OR DATE(br.bank_statement_date) > DATE(?))
       ORDER BY v.voucher_date DESC
       LIMIT 100 OFFSET 0
-    `, [accountId, asOnDate]);
+    `, [accountId, accountId, asOnDate, asOnDate]);
 
-    // Cheques not yet presented (credits in book, not reconciled in CURRENT period)
     const chequesNotPresented = await query(`
       SELECT v.id, v.voucher_number as voucher_no, v.voucher_date, v.amount, v.narration, v.cheque_number
       FROM vouchers v
-      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = $1
-      WHERE v.credit_account_id = $1
+      LEFT JOIN bank_reconciliation br ON br.voucher_id = v.id AND br.bank_account_id = ?
+      WHERE v.credit_account_id = ?
         AND v.status = 'posted'
-        AND DATE(v.voucher_date) <= DATE($2)
-        AND (br.is_reconciled IS NULL OR br.is_reconciled = 0 OR DATE(br.bank_statement_date) > DATE($2))
+        AND DATE(v.voucher_date) <= DATE(?)
+        AND (br.is_reconciled IS NULL OR br.is_reconciled = 0 OR DATE(br.bank_statement_date) > DATE(?))
       ORDER BY v.voucher_date DESC
       LIMIT 100 OFFSET 0
-    `, [accountId, asOnDate]);
+    `, [accountId, accountId, asOnDate, asOnDate]);
 
     const totalDepositsNotCleared = depositsNotCleared.rows.reduce((s, r) => s + r.amount, 0);
     const totalChequesNotPresented = chequesNotPresented.rows.reduce((s, r) => s + r.amount, 0);
@@ -317,7 +294,7 @@ router.get('/statement/:accountId', async (req, res) => {
           adjusted_bank_balance: bankBalance
         },
         // L7: Indication of reconciliation lag
-        latest_reconciliation: await query('SELECT MAX(bank_statement_date) as last_date FROM bank_reconciliation WHERE bank_account_id = $1 AND is_reconciled = 1', [accountId]).then(r => r.rows[0]?.last_date || null)
+        latest_reconciliation: await query('SELECT MAX(bank_statement_date) as last_date FROM bank_reconciliation WHERE bank_account_id = ? AND is_reconciled = 1', [accountId]).then(r => r.rows[0]?.last_date || null)
       }
     });
   } catch (error) {

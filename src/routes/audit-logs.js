@@ -35,10 +35,10 @@ router.get('/export', async (req, res) => {
     if (action && !/^[a-zA-Z0-9_]+$/.test(action)) return res.status(400).json({ success: false, message: 'Invalid action format' });
     if (table_name && !/^[a-zA-Z0-9_]+$/.test(table_name)) return res.status(400).json({ success: false, message: 'Invalid table_name format' });
 
-    if (action) { whereConditions.push(`a.action = $${params.length + 1}`); params.push(action); }
-    if (table_name) { whereConditions.push(`a.table_name = $${params.length + 1}`); params.push(table_name); }
-    if (date_from) { whereConditions.push(`a.created_at >= $${params.length + 1}`); params.push(date_from); }
-    if (date_to) { whereConditions.push(`a.created_at <= $${params.length + 1}`); params.push(date_to + ' 23:59:59'); }
+    if (action) { whereConditions.push('a.action = ?'); params.push(action); }
+    if (table_name) { whereConditions.push('a.table_name = ?'); params.push(table_name); }
+    if (date_from) { whereConditions.push('a.created_at >= ?'); params.push(date_from); }
+    if (date_to) { whereConditions.push('a.created_at <= ?'); params.push(date_to + ' 23:59:59'); }
 
     const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
     const result = await query(
@@ -94,27 +94,27 @@ router.get('/', async (req, res) => {
     let params = [];
 
     if (action) {
-      whereConditions.push(`a.action = $${params.length + 1}`);
+      whereConditions.push('a.action = ?');
       params.push(action);
     }
 
     if (table_name) {
-      whereConditions.push(`a.table_name = $${params.length + 1}`);
+      whereConditions.push('a.table_name = ?');
       params.push(table_name);
     }
 
     if (date_from) {
-      whereConditions.push(`a.created_at >= $${params.length + 1}`);
+      whereConditions.push('a.created_at >= ?');
       params.push(date_from);
     }
-    
+
     if (date_to) {
-      whereConditions.push(`a.created_at <= $${params.length + 1}`);
+      whereConditions.push('a.created_at <= ?');
       params.push(date_to + ' 23:59:59');
     }
 
     const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * safeLimit;
+    const offset = (parseInt(page, 10) - 1) * safeLimit;
 
     // Fetch the logs and join with users to get the user's name
     const result = await query(
@@ -123,7 +123,7 @@ router.get('/', async (req, res) => {
        LEFT JOIN users u ON a.user_id = u.id
        ${whereClause}
        ORDER BY a.created_at DESC
-       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+       LIMIT ? OFFSET ?`,
       [...params, safeLimit, offset]
     );
 

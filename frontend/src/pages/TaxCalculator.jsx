@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Calculator, ArrowRightLeft, TrendingDown, IndianRupee, FileCheck, ChevronDown, ChevronUp } from 'lucide-react';
+import { useState } from 'react';
+import { Calculator, ArrowRightLeft, TrendingDown, FileCheck, ChevronDown, ChevronUp } from 'lucide-react';
 import api from '../services/api';
 
 const SECTION_FIELDS = [

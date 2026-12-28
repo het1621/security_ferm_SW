@@ -95,7 +95,7 @@ export default function FinancialReports() {
     } catch (err) { setError(err?.response?.data?.message || err.message || 'Failed to create budget'); }
   };
 
-  // ─── KPI Cards ─────────────────────────────────────────────────────────────
+  // KPI Cards
   const latestSnapshot = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
 
   return (

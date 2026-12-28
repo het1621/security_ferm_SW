@@ -11,22 +11,24 @@ const { query } = require('../database/connection');
  * @param {string} [options.html] - HTML email body (optional)
  * @param {Array} [options.attachments] - Attachments array
  */
-const sendEmail = async ({ to, subject, text, html, attachments }) => {
+const sendEmail = async ({ to, subject, text, html, attachments, usePlatformEnvOnly = false }) => {
   try {
     let smtpHost = process.env.SMTP_HOST;
     let smtpPort = process.env.SMTP_PORT || 587;
     let smtpUser = process.env.SMTP_USER;
-    let smtpPass = process.env.SMTP_PASSWORD;
+    let smtpPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS;
 
-    // Fetch from system_settings
-    const settingResult = await query("SELECT setting_value FROM system_settings WHERE setting_key = 'smtp_settings'");
-    if (settingResult.rows.length > 0) {
-      const dbSmtp = JSON.parse(settingResult.rows[0].setting_value);
-      if (dbSmtp && dbSmtp.host && dbSmtp.user && dbSmtp.password) {
-        smtpHost = dbSmtp.host;
-        smtpPort = dbSmtp.port || 587;
-        smtpUser = dbSmtp.user;
-        smtpPass = dbSmtp.password;
+    if (!usePlatformEnvOnly) {
+      // Fetch tenant SMTP overrides from system_settings
+      const settingResult = await query("SELECT setting_value FROM system_settings WHERE setting_key = 'smtp_settings'");
+      if (settingResult.rows.length > 0) {
+        const dbSmtp = JSON.parse(settingResult.rows[0].setting_value);
+        if (dbSmtp && dbSmtp.host && dbSmtp.user && dbSmtp.password) {
+          smtpHost = dbSmtp.host;
+          smtpPort = dbSmtp.port || 587;
+          smtpUser = dbSmtp.user;
+          smtpPass = dbSmtp.password;
+        }
       }
     }
 

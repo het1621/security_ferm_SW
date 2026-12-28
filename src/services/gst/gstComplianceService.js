@@ -32,17 +32,14 @@ const STATE_CODES = {
 
 class GSTComplianceService {
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // HSN/SAC Code Management
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getHSNSACCodes(filters = {}) {
     const { type, search, is_active = 1 } = filters;
-    let conditions = ['is_active = $1'];
-    let params = [is_active];
-    let pc = 2;
-    if (type) { conditions.push(`type = $${pc}`); params.push(type); pc++; }
-    if (search) { conditions.push(`(code LIKE $${pc} OR description LIKE $${pc})`); params.push(`%${search}%`); pc++; }
+    const conditions = ['is_active = ?'];
+    const params = [is_active];
+    if (type) { conditions.push('type = ?'); params.push(type); }
+    if (search) { conditions.push('(code LIKE ? OR description LIKE ?)'); params.push(`%${search}%`, `%${search}%`); }
 
     const result = await query(
       `SELECT * FROM hsn_sac_codes WHERE ${conditions.join(' AND ')} ORDER BY code`,
@@ -57,7 +54,7 @@ class GSTComplianceService {
     }
     await query(
       `INSERT INTO hsn_sac_codes (code, type, description, gst_rate, cgst_rate, sgst_rate, igst_rate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [data.code, data.type, data.description, data.gst_rate,
        data.cgst_rate || data.gst_rate / 2, data.sgst_rate || data.gst_rate / 2,
        data.igst_rate || data.gst_rate]
@@ -65,9 +62,7 @@ class GSTComplianceService {
     return this.getHSNSACCodes();
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // GST Configuration
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getConfig() {
     const result = await query(`SELECT * FROM gst_configurations WHERE is_active = 1 ORDER BY id DESC LIMIT 1`);
@@ -78,9 +73,9 @@ class GSTComplianceService {
     const existing = await this.getConfig();
     if (existing) {
       await query(
-        `UPDATE gst_configurations SET gstin=$1, legal_name=$2, trade_name=$3, state_code=$4,
-         state_name=$5, registration_type=$6, default_tax_rate=$7, financial_year=$8,
-         updated_at=CURRENT_TIMESTAMP WHERE id=$9`,
+        `UPDATE gst_configurations SET gstin=?, legal_name=?, trade_name=?, state_code=?,
+         state_name=?, registration_type=?, default_tax_rate=?, financial_year=?,
+         updated_at=CURRENT_TIMESTAMP WHERE id=?`,
         [data.gstin, data.legal_name, data.trade_name, data.state_code,
          data.state_name, data.registration_type, data.default_tax_rate,
          data.financial_year, existing.id]
@@ -89,7 +84,7 @@ class GSTComplianceService {
       await query(
         `INSERT INTO gst_configurations (gstin, legal_name, trade_name, state_code, state_name,
          registration_type, default_tax_rate, financial_year)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [data.gstin, data.legal_name, data.trade_name, data.state_code,
          data.state_name, data.registration_type, data.default_tax_rate, data.financial_year]
       );
@@ -97,9 +92,7 @@ class GSTComplianceService {
     return this.getConfig();
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Supply Type Classification
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Classify supply type based on buyer GSTIN and invoice value.
@@ -158,9 +151,7 @@ class GSTComplianceService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // GSTR-1 Generation
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async generateGSTR1(returnPeriod) {
     const config = await this.getConfig();
@@ -175,7 +166,7 @@ class GSTComplianceService {
               c.state_code as buyer_state_code, c.address as buyer_address
        FROM invoices i
        JOIN clients c ON i.client_id = c.id
-       WHERE strftime('%Y-%m', i.invoice_date) = $1
+       WHERE DATE_FORMAT(i.invoice_date, '%Y-%m') = ?
          AND i.status IN ('sent', 'paid', 'partially_paid')
        ORDER BY i.invoice_date`,
       [returnPeriod]
@@ -303,11 +294,11 @@ class GSTComplianceService {
       `INSERT INTO gstr_filings (return_type, return_period, financial_year, gstin,
        total_taxable_value, total_cgst, total_sgst, total_igst, total_invoices,
        status, json_data, generated_at)
-       VALUES ('GSTR1', $1, $2, $3, $4, $5, $6, $7, $8, 'generated', $9, CURRENT_TIMESTAMP)
-       ON CONFLICT (return_type, return_period, gstin) DO UPDATE SET
-       json_data=EXCLUDED.json_data, total_taxable_value=EXCLUDED.total_taxable_value,
-       total_cgst=EXCLUDED.total_cgst, total_sgst=EXCLUDED.total_sgst,
-       total_igst=EXCLUDED.total_igst, total_invoices=EXCLUDED.total_invoices,
+       VALUES ('GSTR1', ?, ?, ?, ?, ?, ?, ?, ?, 'generated', ?, CURRENT_TIMESTAMP)
+       ON DUPLICATE KEY UPDATE
+       json_data=VALUES(json_data), total_taxable_value=VALUES(total_taxable_value),
+       total_cgst=VALUES(total_cgst), total_sgst=VALUES(total_sgst),
+       total_igst=VALUES(total_igst), total_invoices=VALUES(total_invoices),
        status='generated', generated_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`,
       [returnPeriod, fy, config.gstin, totalTaxable, totalCGST, totalSGST, totalIGST,
        invoices.rows.length, JSON.stringify(gstr1Json)]
@@ -331,9 +322,7 @@ class GSTComplianceService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // GSTR-3B Summary
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async generateGSTR3B(returnPeriod) {
     const config = await this.getConfig();
@@ -351,7 +340,7 @@ class GSTComplianceService {
          COALESCE(SUM(igst_amount), 0) as igst,
          COUNT(*) as count
        FROM invoices 
-       WHERE strftime('%Y-%m', invoice_date) = $1
+       WHERE DATE_FORMAT(invoice_date, '%Y-%m') = ?
          AND status IN ('sent', 'paid', 'partially_paid')`,
       [returnPeriod]
     );
@@ -363,7 +352,7 @@ class GSTComplianceService {
          COALESCE(SUM(CASE WHEN tax_type = 'cgst_sgst' THEN tax_amount / 2 ELSE 0 END), 0) as sgst,
          COALESCE(SUM(CASE WHEN tax_type = 'igst' THEN tax_amount ELSE 0 END), 0) as igst
        FROM expenses
-       WHERE strftime('%Y-%m', expense_date) = $1
+       WHERE DATE_FORMAT(expense_date, '%Y-%m') = ?
          AND status = 'approved'
          AND tax_type IS NOT NULL AND tax_type != 'none'`,
       [returnPeriod]
@@ -409,11 +398,11 @@ class GSTComplianceService {
       `INSERT INTO gstr_filings (return_type, return_period, financial_year, gstin,
        total_taxable_value, total_cgst, total_sgst, total_igst, total_invoices,
        status, json_data, generated_at)
-       VALUES ('GSTR3B', $1, $2, $3, $4, $5, $6, $7, $8, 'generated', $9, CURRENT_TIMESTAMP)
-       ON CONFLICT (return_type, return_period, gstin) DO UPDATE SET
-       json_data=EXCLUDED.json_data, total_taxable_value=EXCLUDED.total_taxable_value,
-       total_cgst=EXCLUDED.total_cgst, total_sgst=EXCLUDED.total_sgst,
-       total_igst=EXCLUDED.total_igst, total_invoices=EXCLUDED.total_invoices,
+       VALUES ('GSTR3B', ?, ?, ?, ?, ?, ?, ?, ?, 'generated', ?, CURRENT_TIMESTAMP)
+       ON DUPLICATE KEY UPDATE
+       json_data=VALUES(json_data), total_taxable_value=VALUES(total_taxable_value),
+       total_cgst=VALUES(total_cgst), total_sgst=VALUES(total_sgst),
+       total_igst=VALUES(total_igst), total_invoices=VALUES(total_invoices),
        status='generated', generated_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`,
       [returnPeriod, fy, config.gstin, out.taxable, netCGST, netSGST, netIGST,
        out.count, JSON.stringify(gstr3b)]
@@ -439,19 +428,16 @@ class GSTComplianceService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Filing Management
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getFilings(filters = {}) {
     const { return_type, financial_year, page = 1, limit = 24 } = filters;
-    let conditions = [];
-    let params = [];
-    let pc = 1;
-    if (return_type) { conditions.push(`return_type = $${pc}`); params.push(return_type); pc++; }
-    if (financial_year) { conditions.push(`financial_year = $${pc}`); params.push(financial_year); pc++; }
+    const conditions = [];
+    const params = [];
+    if (return_type) { conditions.push('return_type = ?'); params.push(return_type); }
+    if (financial_year) { conditions.push('financial_year = ?'); params.push(financial_year); }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT id, return_type, return_period, financial_year, gstin,
@@ -459,14 +445,14 @@ class GSTComplianceService {
               total_invoices, status, filed_date, arn_number, generated_at, created_at
        FROM gstr_filings ${where}
        ORDER BY return_period DESC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
     return result.rows;
   }
 
   async getFiling(id) {
-    const result = await query(`SELECT * FROM gstr_filings WHERE id = $1`, [id]);
+    const result = await query(`SELECT * FROM gstr_filings WHERE id = ?`, [id]);
     const filing = result.rows[0];
     if (filing && filing.json_data) {
       filing.json = JSON.parse(filing.json_data);
@@ -477,15 +463,13 @@ class GSTComplianceService {
   async markFiled(id, arnNumber) {
     await query(
       `UPDATE gstr_filings SET status = 'filed', filed_date = CURRENT_DATE,
-       arn_number = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+       arn_number = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [arnNumber, id]
     );
     return this.getFiling(id);
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Private Helpers
-  // ═══════════════════════════════════════════════════════════════════════════
 
   _aggregateB2CS(records, sellerState) {
     // B2CS is aggregated by rate + place_of_supply

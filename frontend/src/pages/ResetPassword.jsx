@@ -74,7 +74,7 @@ export default function ResetPassword() {
     }
   };
 
-  // ── 1. Checking Token State ──
+  // 1. Checking Token State
   if (tokenStatus === 'checking') {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
@@ -91,7 +91,7 @@ export default function ResetPassword() {
     );
   }
 
-  // ── 2. Invalid or Expired Token State ──
+  // 2. Invalid or Expired Token State
   if (tokenStatus === 'invalid') {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
@@ -125,7 +125,7 @@ export default function ResetPassword() {
     );
   }
 
-  // ── 3. Reset Password Form (Token is Valid) ──
+  // 3. Reset Password Form (Token is Valid)
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md">

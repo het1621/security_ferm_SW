@@ -1,14 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { Wallet, TrendingUp, TrendingDown, Download, Printer, Calendar, RefreshCw, ChevronDown, ChevronUp, ArrowUpRight, ArrowDownRight, FileText, Users, Receipt, IndianRupee, Building2, BarChart3, Minus } from 'lucide-react';
+import { Wallet, TrendingUp, TrendingDown, Download, Printer, RefreshCw, ChevronDown, ChevronUp, ArrowUpRight, ArrowDownRight, FileText, Users, Receipt, IndianRupee, Building2, BarChart3 } from 'lucide-react';
 import api from '../services/api';
 import * as XLSX from 'xlsx';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, ComposedChart, Bar, Legend, ReferenceLine } from 'recharts';
-
+import { XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, ComposedChart, Bar, Legend, ReferenceLine } from 'recharts';
 function fmt(val) {
   return `₹${parseFloat(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
-}
-function fmtDec(val) {
-  return `₹${parseFloat(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 function pct(val) { return `${parseFloat(val || 0).toFixed(1)}%`; }
 function formatDate(d) {
@@ -153,7 +149,7 @@ export default function PLAccount() {
       });
       setSaveStatus({ type: 'success', msg: 'P&L statement saved to Statement Archive!' });
       setTimeout(() => setSaveStatus(null), 3000);
-    } catch (err) {
+    } catch {
       setSaveStatus({ type: 'error', msg: 'Failed to save P&L statement' });
       setTimeout(() => setSaveStatus(null), 3000);
     } finally {

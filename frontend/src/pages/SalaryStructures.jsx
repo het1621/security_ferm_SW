@@ -113,7 +113,7 @@ export default function SalaryStructures() {
     try {
       const res = await api.get(`/salary-structures/${id}/employees`);
       setEmployees(res.data || []);
-    } catch (err) {
+    } catch {
       setEmployees([]);
     }
     setExpandedId(id);
@@ -148,7 +148,7 @@ export default function SalaryStructures() {
     return b + d + h + o;
   };
 
-  // ─── Modal Form (shared between create and edit) ────────────────────────────
+  // Modal Form (shared between create and edit)
   const renderForm = (onSubmit, buttonText) => (
     <form onSubmit={onSubmit} className="space-y-4">
       <div>

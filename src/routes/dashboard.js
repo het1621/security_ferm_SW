@@ -36,7 +36,7 @@ router.get('/', async (req, res) => {
           COALESCE(SUM(payment_due), 0) as total_outstanding,
           COUNT(*) as invoice_count,
           COALESCE(SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END), 0) as overdue_count
-         FROM invoices WHERE invoice_date >= $1 AND status != 'cancelled'`,
+         FROM invoices WHERE invoice_date >= ? AND status != 'cancelled'`,
         [monthStart]
       ),
 
@@ -59,7 +59,7 @@ router.get('/', async (req, res) => {
       // 4. Expense this month
       query(
         `SELECT COALESCE(SUM(amount), 0) as total_expenses
-         FROM expenses WHERE expense_date >= $1 AND status IN ('approved', 'paid')`,
+         FROM expenses WHERE expense_date >= ? AND status IN ('approved', 'paid')`,
         [monthStart]
       ),
 
@@ -103,7 +103,7 @@ router.get('/', async (req, res) => {
       // 9. Expense by category this month
       query(
         `SELECT category, COALESCE(SUM(amount), 0) as total
-         FROM expenses WHERE expense_date >= $1 AND status IN ('approved', 'paid')
+         FROM expenses WHERE expense_date >= ? AND status IN ('approved', 'paid')
          GROUP BY category ORDER BY total DESC`,
         [monthStart]
       )

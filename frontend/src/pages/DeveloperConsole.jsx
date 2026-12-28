@@ -1,9 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { ShieldAlert, AlertTriangle, AlertCircle, Info, RefreshCw, CheckCircle, Trash2, Search, X } from 'lucide-react';
 import { format } from 'date-fns';
-
 const DeveloperConsole = () => {
   const { user } = useAuth();
   const [errors, setErrors] = useState([]);
@@ -25,8 +24,6 @@ const DeveloperConsole = () => {
   const [selectedError, setSelectedError] = useState(null);
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, pages: 0 });
   const [resolvingId, setResolvingId] = useState(null);
-
-
 
   const fetchStats = async () => {
     try {

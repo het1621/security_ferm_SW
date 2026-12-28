@@ -1,0 +1,16 @@
+node_modules
+frontend/node_modules
+frontend-dist
+frontend/dist
+coverage
+logs
+backups
+auto-backups
+private-uploads
+public-assets
+storage
+uploads
+package-lock.json
+frontend/package-lock.json
+*.sql
+*.min.js

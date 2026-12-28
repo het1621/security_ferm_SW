@@ -67,7 +67,7 @@ export default function Ledger() {
       setCatError('');
       const res = await api.get('/settings/system/payroll_adjustment_categories');
       setCategories(JSON.parse(res.data || '[]'));
-    } catch (err) {
+    } catch {
       setCatError('Failed to load categories'); // H5
       setCategories([]);
     }
@@ -116,7 +116,7 @@ export default function Ledger() {
     let cat;
     try {
       cat = JSON.parse(form.category);
-    } catch (err) {
+    } catch {
       alert('Invalid category format');
       return;
     }

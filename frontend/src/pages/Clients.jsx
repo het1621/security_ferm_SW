@@ -152,7 +152,7 @@ export default function Clients() {
       if (res.data) {
         setStatementData(res.data);
       }
-    } catch (err) {
+    } catch {
       alert('Failed to load statement');
     } finally {
       setStatementLoading(false);

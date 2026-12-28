@@ -8,7 +8,7 @@ export default function Attendance() {
   const [loading, setLoading] = useState(true);
   const [dateFilter, setDateFilter] = useState(format(new Date(), 'yyyy-MM-dd'));
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
-  const [employees, setEmployees] = useState([]);
+  const [, setEmployees] = useState([]);
   const [bulkRecords, setBulkRecords] = useState([]);
   const [bulkDate, setBulkDate] = useState(format(new Date(), 'yyyy-MM-dd'));
   const [submitting, setSubmitting] = useState(false);

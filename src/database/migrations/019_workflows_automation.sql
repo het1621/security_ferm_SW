@@ -7,7 +7,7 @@
 -- 1. Workflow Rules (trigger > condition > action engine)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS workflow_rules (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
   description TEXT,
   
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS workflow_rules (
 -- 2. Notifications
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS notifications (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   user_id INTEGER,
   
   title VARCHAR(200) NOT NULL,
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 -- 3. Reminder Escalations (invoice payment follow-ups)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS reminder_escalations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   invoice_id INTEGER NOT NULL,
   
   escalation_level INTEGER DEFAULT 1 CHECK (escalation_level BETWEEN 1 AND 4),
@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS reminder_escalations (
 -- 4. Auto-Approval Rules
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS auto_approval_rules (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
   
   entity_type VARCHAR(20) NOT NULL CHECK (entity_type IN (
@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS auto_approval_rules (
 -- 5. Workflow Execution Log
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS workflow_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   workflow_rule_id INTEGER NOT NULL,
   
   trigger_data TEXT,
@@ -149,16 +149,16 @@ CREATE TABLE IF NOT EXISTS workflow_logs (
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 6. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, is_read);
-CREATE INDEX IF NOT EXISTS idx_notif_entity ON notifications(entity_type, entity_id);
-CREATE INDEX IF NOT EXISTS idx_reminder_invoice ON reminder_escalations(invoice_id);
-CREATE INDEX IF NOT EXISTS idx_workflow_trigger ON workflow_rules(trigger_entity, trigger_event);
-CREATE INDEX IF NOT EXISTS idx_workflow_log ON workflow_logs(workflow_rule_id, created_at);
+CREATE INDEX idx_notif_user ON notifications(user_id, is_read);
+CREATE INDEX idx_notif_entity ON notifications(entity_type, entity_id);
+CREATE INDEX idx_reminder_invoice ON reminder_escalations(invoice_id);
+CREATE INDEX idx_workflow_trigger ON workflow_rules(trigger_entity, trigger_event);
+CREATE INDEX idx_workflow_log ON workflow_logs(workflow_rule_id, created_at);
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 7. Seed Default Workflow Rules
 -- ═══════════════════════════════════════════════════════════════════════════
-INSERT OR IGNORE INTO workflow_rules (name, trigger_entity, trigger_event, condition_json, action_type, action_config, priority) VALUES
+INSERT IGNORE INTO workflow_rules (name, trigger_entity, trigger_event, condition_json, action_type, action_config, priority) VALUES
   ('Invoice Overdue 15 Days', 'invoice', 'overdue',
    '{"field":"days_overdue","operator":">=","value":15}',
    'create_reminder', '{"reminder_type":"gentle","message":"Payment reminder: Invoice is 15 days overdue"}', 1),
@@ -176,7 +176,7 @@ INSERT OR IGNORE INTO workflow_rules (name, trigger_entity, trigger_event, condi
    'send_notification', '{"type":"warning","title":"Budget Alert","message":"Category spending has exceeded 90% of budget"}', 4);
 
 -- Seed Default Auto-Approval Rules
-INSERT OR IGNORE INTO auto_approval_rules (name, entity_type, max_amount, is_active) VALUES
+INSERT IGNORE INTO auto_approval_rules (name, entity_type, max_amount, is_active) VALUES
   ('Small Expenses Auto-Approve', 'expense', 5000, 1),
   ('Standard Payroll Auto-Approve', 'payroll', NULL, 1),
   ('Recurring Invoice Auto-Approve', 'invoice', NULL, 1);

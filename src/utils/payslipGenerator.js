@@ -30,10 +30,16 @@ function generatePayslipPDF(payroll, employee, client, agencySettings, dataCallb
 
   let hasLogo = false;
   if (agencySettings?.agency_logo_url) {
+    const { getTenantPublicDir, resolveSafePath } = require('./fileStorage');
+    const { isMultiTenantEnabled } = require('../tenancy/tenantContext');
     const logoName = path.basename(agencySettings.agency_logo_url);
-    const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-    const logoPath = path.join(uploadDir, logoName);
-    if (fs.existsSync(logoPath)) {
+    const logosDir = getTenantPublicDir('logos');
+    let logoPath = resolveSafePath(logosDir, logoName);
+    if ((!logoPath || !fs.existsSync(logoPath)) && !isMultiTenantEnabled()) {
+      const legacyDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
+      logoPath = resolveSafePath(legacyDir, logoName);
+    }
+    if (logoPath && fs.existsSync(logoPath)) {
       try {
         doc.image(logoPath, 50, 50, { fit: [80, 50], align: 'left', valign: 'top' });
         hasLogo = true;

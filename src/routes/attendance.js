@@ -4,18 +4,23 @@ const router = express.Router();
 const { query } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validators');
-const multer = require('multer');
 const csv = require('csv-parser');
 const fs = require('fs');
-
 const path = require('path');
 const { logError } = require('../utils/errorLogger');
-const baseUploadPath = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-const tempDir = path.join(baseUploadPath, 'temp');
-if (!fs.existsSync(tempDir)) {
-  fs.mkdirSync(tempDir, { recursive: true });
-}
-const upload = multer({ dest: tempDir });
+const {
+  getTenantPrivateDir,
+  validateUploadedFile,
+  removeFileSafe,
+  createUploadMiddleware,
+} = require('../utils/fileStorage');
+
+const upload = createUploadMiddleware({
+  targetDir: () => getTenantPrivateDir('tmp'),
+  allowedTypes: ['csv'],
+  maxSizeBytes: 5 * 1024 * 1024,
+  prefix: 'attendance_import',
+});
 
 router.use(authMiddleware);
 router.use(requirePermission('manage_employees'));
@@ -28,14 +33,14 @@ router.get('/', async (req, res) => {
     let params = [];
     let pc = 1;
 
-    if (employee_id) { conditions.push(`a.employee_id = $${pc}`); params.push(employee_id); pc++; }
-    if (client_id) { conditions.push(`a.client_id = $${pc}`); params.push(client_id); pc++; }
-    if (from_date) { conditions.push(`a.attendance_date >= $${pc}`); params.push(from_date); pc++; }
-    if (to_date) { conditions.push(`a.attendance_date <= $${pc}`); params.push(to_date); pc++; }
-    if (status) { conditions.push(`a.status = $${pc}`); params.push(status); pc++; }
+    if (employee_id) { conditions.push('a.employee_id = ?'); params.push(employee_id); }
+    if (client_id) { conditions.push('a.client_id = ?'); params.push(client_id); }
+    if (from_date) { conditions.push('a.attendance_date >= ?'); params.push(from_date); }
+    if (to_date) { conditions.push('a.attendance_date <= ?'); params.push(to_date); }
+    if (status) { conditions.push('a.status = ?'); params.push(status); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT a.*, e.full_name as employee_name, e.employee_id as emp_id, c.name as client_name
@@ -44,8 +49,8 @@ router.get('/', async (req, res) => {
        LEFT JOIN clients c ON a.client_id = c.id
        ${where}
        ORDER BY a.attendance_date DESC, e.full_name ASC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(`SELECT COUNT(*) AS count FROM attendance a ${where}`, params);
@@ -84,7 +89,7 @@ router.post('/', validate(schemas.markAttendance), async (req, res) => {
 
     const result = await query(
       `INSERT INTO attendance (employee_id, client_id, attendance_date, check_in_time, check_out_time, hours_worked, status, notes, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       VALUES (?,?,?,?,?,?,?,?,?)
        ON DUPLICATE KEY UPDATE
          client_id=VALUES(client_id), check_in_time=VALUES(check_in_time), check_out_time=VALUES(check_out_time),
          hours_worked=VALUES(hours_worked), status=VALUES(status), notes=VALUES(notes), updated_at=CURRENT_TIMESTAMP`,
@@ -93,7 +98,7 @@ router.post('/', validate(schemas.markAttendance), async (req, res) => {
 
     // Fetch the inserted/updated row
     const fetched = await query(
-      'SELECT * FROM attendance WHERE employee_id = $1 AND attendance_date = $2',
+      'SELECT * FROM attendance WHERE employee_id = ? AND attendance_date = ?',
       [employee_id, attendance_date]
     );
     res.status(201).json({ success: true, data: fetched.rows[0] });
@@ -128,7 +133,7 @@ router.post('/bulk', validate(schemas.bulkAttendance), async (req, res) => {
         }
         await query(
           `INSERT INTO attendance (employee_id, attendance_date, check_in_time, check_out_time, hours_worked, status, notes, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           VALUES (?,?,?,?,?,?,?,?)
            ON DUPLICATE KEY UPDATE status=VALUES(status)`,
           [employee_id, attendance_date, check_in_time || null, check_out_time || null, hours_worked, status, notes, req.user.userId]
         );
@@ -164,7 +169,7 @@ router.get('/summary/:employee_id/:month', async (req, res) => {
         COALESCE(SUM(hours_worked), 0) as total_hours,
         COUNT(*) as total_records
        FROM attendance
-       WHERE employee_id = $1 AND attendance_date BETWEEN $2 AND $3`,
+       WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?`,
       [employee_id, startDate, endDate]
     );
 
@@ -181,15 +186,25 @@ router.post('/bulk-upload', upload.single('file'), (req, res) => {
     return res.status(400).json({ success: false, message: 'No file uploaded' });
   }
 
+  const uploadedPath = req.file.path;
+  const sigCheck = validateUploadedFile(uploadedPath, ['csv']);
+  if (!sigCheck.valid) {
+    removeFileSafe(uploadedPath);
+    return res.status(400).json({ success: false, message: sigCheck.reason });
+  }
+
   const results = [];
   const errors = [];
   let successCount = 0;
 
-  fs.createReadStream(req.file.path)
+  fs.createReadStream(uploadedPath)
     .pipe(csv())
     .on('data', (data) => results.push(data))
-    .on('error', (err) => {
-      res.status(500).json({ success: false, message: 'Failed to read CSV file' });
+    .on('error', () => {
+      removeFileSafe(uploadedPath);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, message: 'Failed to read CSV file' });
+      }
     })
     .on('end', async () => {
       try {
@@ -202,7 +217,7 @@ router.post('/bulk-upload', upload.single('file'), (req, res) => {
           if (row.id) {
             empId = row.id;
           } else if (row.employee_id) {
-            const empRes = await query('SELECT id FROM employees WHERE employee_id = $1', [row.employee_id]);
+            const empRes = await query('SELECT id FROM employees WHERE employee_id = ?', [row.employee_id]);
             if (empRes.rows.length > 0) empId = empRes.rows[0].id;
           }
           
@@ -233,7 +248,7 @@ router.post('/bulk-upload', upload.single('file'), (req, res) => {
 
           await query(
             `INSERT INTO attendance (employee_id, attendance_date, check_in_time, check_out_time, hours_worked, status, notes, created_by)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+             VALUES (?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                check_in_time=VALUES(check_in_time), check_out_time=VALUES(check_out_time),
                hours_worked=VALUES(hours_worked), status=VALUES(status), notes=VALUES(notes)`,
@@ -252,14 +267,14 @@ router.post('/bulk-upload', upload.single('file'), (req, res) => {
         successCount,
         errors
       });
-      // Clean up the temp file after processing is complete
-      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
       } catch (err) {
     logError(err, typeof req !== 'undefined' ? req : {}, { feature: 'attendance' });
         logger.error('Bulk upload error:', err);
         if (!res.headersSent) {
           res.status(500).json({ success: false, message: 'An error occurred during bulk processing' });
         }
+      } finally {
+        removeFileSafe(uploadedPath);
       }
     });
 });

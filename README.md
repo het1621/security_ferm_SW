@@ -1,173 +1,56 @@
-# 🛡️ Security Firm Management Software
+# Security Firm Management Software
 
-A full-featured desktop ERP application built for private security agencies. Manages employees, clients, payroll, invoicing, attendance, GST compliance, financial reports, and more — all running locally on the firm's own hardware.
+Web ERP / SaaS platform for private security agencies managing employees, clients, attendance, payroll, GST invoicing, vouchers, bank reconciliation, and financial reporting.
 
-> **Built with:** Electron · Node.js · Express · React · MySQL · Vite
+**Stack:** Node.js · Express · MySQL 8+ · React (Vite)
 
----
-
-## ✨ Features
-
-| Module | Description |
-|---|---|
-| 👥 **Employees** | Full employee lifecycle, documents, salary structures |
-| 🕐 **Attendance** | Daily & bulk marking, shift tracking |
-| 💰 **Payroll** | Auto-generate slips, approve & pay, PF/ESI/TDS/Gratuity |
-| 🧾 **Invoices** | GST invoicing (CGST/SGST/IGST), recurring, PDF export |
-| 📋 **Clients** | Client profiles, billing history, statement export |
-| 🏪 **Vendors** | Vendor payments and statement tracking |
-| 💳 **Vouchers** | Payment/Receipt/Journal/Contra vouchers |
-| 🏦 **Bank Reconciliation** | Match bank entries against recorded transactions |
-| 📊 **Reports** | P&L, Balance Sheet, TDS, GST bifurcation, expense summary |
-| 🔒 **Audit Logs** | All actions logged with user, timestamp, IP |
-| 🌐 **LAN Multi-user** | Admin runs app, team accesses via browser on same WiFi |
-| 🔑 **License System** | Hardware-locked licensing via License Manager server |
-
----
-
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────┐
-│           Electron Shell            │  ← Desktop wrapper (main.js)
-│  ┌───────────────────────────────┐  │
-│  │     Express API Server        │  │  ← src/index.js  (port 3000)
-│  │     (Node.js + MySQL)         │  │
-│  └───────────────────────────────┘  │
-│  ┌───────────────────────────────┐  │
-│  │     React Frontend (Vite)     │  │  ← frontend/src/
-│  │     Served from frontend-dist │  │
-│  └───────────────────────────────┘  │
-└─────────────────────────────────────┘
-         ↕ LAN access via browser
-    http://<server-ip>:3000
-```
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- Node.js 18+
+## Prerequisites
+- Node.js 20+
 - MySQL 8.0+
-- Windows 10/11 (primary target; Electron build)
 
-### Development Setup
+## Local Setup
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/het1621/security_ferm_SW.git
-cd security_ferm_SW
-
-# 2. Install backend dependencies
+# 1. Install backend and frontend dependencies
 npm install
-
-# 3. Install frontend dependencies
 npm install --prefix frontend
 
-# 4. Set up environment variables
+# 2. Create environment file (use a dedicated least-privilege MySQL user)
 cp .env.example .env
-# Edit .env with your MySQL credentials
 
-# 5. Run database migrations
-node src/database/migrationRunner.js
+# 3. Provision database and app user (Windows PowerShell)
+./scripts/create_db.ps1 -DbName security_firm_dev -AppUser security_app -AppPassword "<strong-password>"
 
-# 6. Start backend (port 3000)
-npm run server
+# 4. Run database migrations
+npm run migrate
 
-# 7. Start frontend (port 5173)
-npm run dev:frontend
+# 5. Optional: seed a local *_dev or *_test database
+# SEED_DESTRUCTIVE=true DB_NAME=security_firm_dev npm run seed:dev
 
-# Or start both together
-npm run dev
-```
-
-### Build Electron App (Windows)
-
-```bash
-# Build the frontend first
+# 6. Build frontend and start server
 npm run build:frontend
-
-# Package as Electron app
-npm run build
+npm start
 ```
 
----
+For development with hot reload:
+- Backend: `npm run dev` (listens on `http://127.0.0.1:3000`)
+- Frontend: `npm --prefix frontend run dev` (Vite on `http://localhost:5173`)
 
-## 📁 Project Structure
+## Canonical Scripts
 
-```
-security_ferm_SW/
-├── main.js                  # Electron entry point
-├── preload.js               # Electron preload bridge
-├── src/
-│   ├── index.js             # Express server entry
-│   ├── routes/              # API route handlers (one file per module)
-│   ├── services/            # Business logic (payroll, GST, invoicing, ...)
-│   ├── middleware/          # Auth, audit, error handling
-│   ├── utils/               # Logger, PDF generator, email, scheduler
-│   └── database/
-│       ├── connection.js    # MySQL connection pool
-│       ├── schema.sql       # Full database schema
-│       ├── migrations/      # Incremental SQL/JS migrations
-│       └── seed.js          # Development seed data
-├── frontend/
-│   ├── src/
-│   │   ├── pages/           # One component per app page
-│   │   ├── components/      # Shared UI components
-│   │   ├── services/        # Axios API client
-│   │   ├── context/         # React auth context
-│   │   └── utils/           # API URL resolver, error logger
-│   └── vite.config.js
-├── tests/                   # Jest test suites
-├── scripts/                 # DB setup, build, and dev utilities
-└── docs/                    # Developer documentation
-```
+| Script | Purpose |
+|---|---|
+| `npm start` | Start Express API and serve `frontend-dist/` |
+| `npm run dev` | Start backend with `node --watch` |
+| `npm run build:frontend` | Build React app into `frontend-dist/` |
+| `npm run build` | Alias for `build:frontend` |
+| `npm run migrate` | Run pending native MySQL migrations with checksum validation |
+| `npm run seed:dev` | Destructive seed (requires `SEED_DESTRUCTIVE=true` and `*_test`/`*_dev` DB) |
+| `npm test` | Run Jest suite (requires `DB_NAME` containing `test`) |
+| `npm run test:coverage` | Run Jest with coverage |
 
----
-
-## 🔧 Key Scripts
-
-```bash
-npm run dev              # Start backend + frontend in dev mode
-npm run server           # Backend only (nodemon)
-npm run dev:frontend     # Frontend only (Vite)
-npm run build:frontend   # Build React app into frontend-dist/
-npm run build            # Package Electron app
-npm test                 # Run Jest test suite
-```
-
----
-
-## 🌐 LAN Multi-User Access
-
-The app supports browser-based access from other PCs on the same network:
-
-1. Run the Electron app on the main/server PC
-2. Other team members open `http://<server-ip>:3000` in their browser
-3. The server IP is shown in the app's Settings → Team Members section
-4. Admin creates team member accounts via Settings → Users
-
----
-
-## 🔒 Security
-
-- JWT authentication with refresh token rotation
-- bcrypt password hashing (12 rounds)
-- Role-based access control (`admin`, `manager`, `accountant`, `viewer`)
-- Rate limiting on all API routes
-- Helmet.js CSP headers
-- All sensitive fields redacted in server logs
-- Audit trail for every data-modifying action
-
----
-
-## 📄 License
-
-Proprietary — All rights reserved. This software is licensed, not sold.
-
----
-
-## 🤝 Contributing
-
-This is a private project. For access or collaboration, contact the repository owner.
+## Security Notes
+- Private employee documents, expense receipts, and temporary imports live under `PRIVATE_UPLOAD_DIR` (never served statically). Only branding logos under `PUBLIC_ASSETS_DIR` are public.
+- Refresh tokens are stored in `HttpOnly`, `SameSite=Strict` cookies (`Secure` in production).
+- Never run `src/database/seed.js` or commit database dumps/backups.
+- Production startup fails closed when `JWT_SECRET`, `DB_PASSWORD`, or `ALLOWED_ORIGINS` are missing or when `DB_USER` is `root`.

@@ -41,7 +41,7 @@ class RecurringInvoiceService {
         (client_id, monthly_rate, tax_type, discount_amount, is_rcm_applicable,
          frequency, start_date, end_date, next_invoice_date, auto_generate,
          reminder_days, invoice_description, invoice_notes, status, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'active', $14)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
       [
         client_id, monthly_rate, tax_type, discount_amount, is_rcm_applicable,
         frequency, start_date, end_date, next_invoice_date, auto_generate,
@@ -69,7 +69,7 @@ class RecurringInvoiceService {
        FROM recurring_invoices ri
        JOIN clients c ON ri.client_id = c.id
        LEFT JOIN users u ON ri.created_by = u.id
-       WHERE ri.id = $1`,
+       WHERE ri.id = ?`,
       [id]
     );
     return result.rows[0] || null;
@@ -81,16 +81,15 @@ class RecurringInvoiceService {
   async findAll(filters = {}) {
     const { client_id, status, frequency, page = 1, limit = 50 } = filters;
 
-    let conditions = [];
-    let params = [];
-    let pc = 1;
+    const conditions = [];
+    const params = [];
 
-    if (client_id) { conditions.push(`ri.client_id = $${pc}`); params.push(client_id); pc++; }
-    if (status) { conditions.push(`ri.status = $${pc}`); params.push(status); pc++; }
-    if (frequency) { conditions.push(`ri.frequency = $${pc}`); params.push(frequency); pc++; }
+    if (client_id) { conditions.push('ri.client_id = ?'); params.push(client_id); }
+    if (status) { conditions.push('ri.status = ?'); params.push(status); }
+    if (frequency) { conditions.push('ri.frequency = ?'); params.push(frequency); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT ri.*, c.name as client_name, c.email as client_email
@@ -98,8 +97,8 @@ class RecurringInvoiceService {
        JOIN clients c ON ri.client_id = c.id
        ${where}
        ORDER BY ri.next_invoice_date ASC, ri.created_at DESC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(
@@ -126,7 +125,6 @@ class RecurringInvoiceService {
 
     const fields = [];
     const params = [];
-    let pc = 1;
 
     const allowedFields = [
       'monthly_rate', 'tax_type', 'discount_amount', 'is_rcm_applicable',
@@ -136,19 +134,18 @@ class RecurringInvoiceService {
 
     for (const field of allowedFields) {
       if (data[field] !== undefined) {
-        fields.push(`${field} = $${pc}`);
+        fields.push(`${field} = ?`);
         params.push(data[field]);
-        pc++;
       }
     }
 
     if (fields.length === 0) return existing;
 
-    fields.push(`updated_at = CURRENT_TIMESTAMP`);
+    fields.push('updated_at = CURRENT_TIMESTAMP');
     params.push(id);
 
     await query(
-      `UPDATE recurring_invoices SET ${fields.join(', ')} WHERE id = $${pc}`,
+      `UPDATE recurring_invoices SET ${fields.join(', ')} WHERE id = ?`,
       params
     );
 
@@ -165,7 +162,7 @@ class RecurringInvoiceService {
     if (!existing) throw new Error('Recurring invoice not found');
 
     await query(
-      `UPDATE recurring_invoices SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      `UPDATE recurring_invoices SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [id]
     );
 
@@ -182,7 +179,7 @@ class RecurringInvoiceService {
     if (existing.status !== 'active') throw new Error('Only active recurring invoices can be paused');
 
     await query(
-      `UPDATE recurring_invoices SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      `UPDATE recurring_invoices SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [id]
     );
 
@@ -203,8 +200,8 @@ class RecurringInvoiceService {
 
     await query(
       `UPDATE recurring_invoices 
-       SET status = 'active', next_invoice_date = $1, updated_at = CURRENT_TIMESTAMP 
-       WHERE id = $2`,
+       SET status = 'active', next_invoice_date = ?, updated_at = CURRENT_TIMESTAMP 
+       WHERE id = ?`,
       [nextDate, id]
     );
 
@@ -265,7 +262,7 @@ class RecurringInvoiceService {
          amount_subtotal, tax_rate, tax_amount, cgst_amount, sgst_amount, igst_amount,
          discount_amount, final_amount, payment_due, status, 
          recurring_invoice_id, is_recurring, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16, 1, $17)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?)`,
       [
         recurring.client_id,
         invoiceNumber,
@@ -287,7 +284,7 @@ class RecurringInvoiceService {
       ]
     );
 
-    const generatedInvoiceId = invoiceResult.lastInsertRowid;
+    const generatedInvoiceId = invoiceResult.insertId;
 
     // Update recurring invoice: advance next_invoice_date
     const nextDate = calculateNextDate(billingStart, recurring.frequency);
@@ -300,8 +297,8 @@ class RecurringInvoiceService {
 
     await query(
       `UPDATE recurring_invoices 
-       SET next_invoice_date = $1, last_invoice_date = $2, status = $3, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $4`,
+       SET next_invoice_date = ?, last_invoice_date = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
       [nextDate, todayDate, newStatus, id]
     );
 
@@ -330,9 +327,9 @@ class RecurringInvoiceService {
        JOIN clients c ON ri.client_id = c.id
        WHERE ri.status = 'active'
          AND ri.auto_generate = 1
-         AND ri.next_invoice_date <= $1
-         AND (ri.end_date IS NULL OR ri.end_date >= $1)`,
-      [todayStr]
+         AND ri.next_invoice_date <= ?
+         AND (ri.end_date IS NULL OR ri.end_date >= ?)`,
+      [todayStr, todayStr]
     );
     return result.rows;
   }
@@ -347,8 +344,8 @@ class RecurringInvoiceService {
        JOIN clients c ON ri.client_id = c.id
        WHERE ri.status = 'active'
          AND ri.reminder_days > 0
-         AND date(ri.next_invoice_date, '-' || ri.reminder_days || ' days') <= date('now')
-         AND ri.next_invoice_date > date('now')`,
+         AND DATE_SUB(ri.next_invoice_date, INTERVAL ri.reminder_days DAY) <= CURDATE()
+         AND ri.next_invoice_date > CURDATE()`,
       []
     );
     return result.rows;
@@ -362,9 +359,9 @@ class RecurringInvoiceService {
       `SELECT ril.*, i.invoice_number, i.final_amount, i.status as invoice_status
        FROM recurring_invoice_log ril
        LEFT JOIN invoices i ON ril.generated_invoice_id = i.id
-       WHERE ril.recurring_invoice_id = $1
+       WHERE ril.recurring_invoice_id = ?
        ORDER BY ril.created_at DESC
-       LIMIT $2`,
+       LIMIT ?`,
       [id, limit]
     );
     return result.rows;
@@ -391,7 +388,7 @@ class RecurringInvoiceService {
        FROM recurring_invoices ri
        JOIN clients c ON ri.client_id = c.id
        WHERE ri.status = 'active'
-         AND ri.next_invoice_date <= date('now', '+7 days')
+         AND ri.next_invoice_date <= DATE_ADD(CURDATE(), INTERVAL 7 DAY)
        ORDER BY ri.next_invoice_date ASC
        LIMIT 10`
     );
@@ -402,7 +399,7 @@ class RecurringInvoiceService {
     };
   }
 
-  // ─── Private Helpers ──────────────────────────────────────────────────────
+  // Private Helpers
 
   /**
    * Calculate billing period end date based on frequency.
@@ -456,8 +453,8 @@ class RecurringInvoiceService {
     const result = await query(
       `SELECT invoice_number FROM invoices 
        WHERE invoice_number LIKE 'INV-%' 
-         AND invoice_date >= $1 
-         AND invoice_date < $2
+         AND invoice_date >= ? 
+         AND invoice_date < ?
        ORDER BY id DESC LIMIT 1`,
       [fyStartDate, fyEndDate]
     );
@@ -481,7 +478,7 @@ class RecurringInvoiceService {
     try {
       await query(
         `INSERT INTO recurring_invoice_log (recurring_invoice_id, generated_invoice_id, action, details)
-         VALUES ($1, $2, $3, $4)`,
+         VALUES (?, ?, ?, ?)`,
         [recurringInvoiceId, generatedInvoiceId, action, details]
       );
     } catch (err) {

@@ -16,9 +16,7 @@ const gstService = require('../services/gst/gstComplianceService');
 
 router.use(authMiddleware);
 
-// ═══════════════════════════════════════════════════════════════════════════
 // GST Configuration
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/config', requirePermission('manage_tax'), async (req, res) => {
   try {
@@ -67,9 +65,7 @@ router.post('/config', requirePermission('manage_tax'), async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // HSN/SAC Codes
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/hsn-sac', requirePermission('manage_tax'), async (req, res) => {
   try {
@@ -126,11 +122,9 @@ router.post('/hsn-sac', requirePermission('manage_tax'), async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // GST Calculation (pure, no DB)
-// ═══════════════════════════════════════════════════════════════════════════
 
-router.post('/calculate', async (req, res) => {
+router.post('/calculate', requirePermission('manage_tax', 'manage_invoices'), async (req, res) => {
   try {
     // Accept 'base_amount' as alias for 'taxable_value'
     const taxable_value = req.body.taxable_value ?? req.body.base_amount;
@@ -166,7 +160,7 @@ router.post('/calculate', async (req, res) => {
   }
 });
 
-router.post('/classify-supply', async (req, res) => {
+router.post('/classify-supply', requirePermission('manage_tax', 'manage_invoices'), async (req, res) => {
   try {
     const schema = Joi.object({
       buyer_gstin: Joi.string().allow('', null),
@@ -194,9 +188,7 @@ router.post('/classify-supply', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // GSTR-1 Generation
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/gstr1/generate', requirePermission('manage_tax'), async (req, res) => {
   try {
@@ -210,7 +202,7 @@ router.post('/gstr1/generate', requirePermission('manage_tax'), async (req, res)
     if (new Date(y, m - 1) > new Date()) throw new Error('Cannot generate return for future period');
 
     const { query } = require('../database/connection');
-    const existing = await query('SELECT id FROM gst_filings WHERE return_period = $1 AND return_type = $2', [value.return_period, 'GSTR1']);
+    const existing = await query('SELECT id FROM gst_filings WHERE return_period = ? AND return_type = ?', [value.return_period, 'GSTR1']);
     if (existing.rows.length > 0) throw new Error(`GSTR-1 for ${value.return_period} already exists.`);
 
     const result = await gstService.generateGSTR1(value.return_period);
@@ -230,9 +222,7 @@ router.post('/gstr1/generate', requirePermission('manage_tax'), async (req, res)
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // GSTR-3B Generation
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/gstr3b/generate', requirePermission('manage_tax'), async (req, res) => {
   try {
@@ -246,7 +236,7 @@ router.post('/gstr3b/generate', requirePermission('manage_tax'), async (req, res
     if (new Date(y, m - 1) > new Date()) throw new Error('Cannot generate return for future period');
 
     const { query } = require('../database/connection');
-    const existing = await query('SELECT id FROM gst_filings WHERE return_period = $1 AND return_type = $2', [value.return_period, 'GSTR3B']);
+    const existing = await query('SELECT id FROM gst_filings WHERE return_period = ? AND return_type = ?', [value.return_period, 'GSTR3B']);
     if (existing.rows.length > 0) throw new Error(`GSTR-3B for ${value.return_period} already exists.`);
 
     const result = await gstService.generateGSTR3B(value.return_period);
@@ -262,9 +252,7 @@ router.post('/gstr3b/generate', requirePermission('manage_tax'), async (req, res
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Filings Management
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/filings', requirePermission('manage_tax'), async (req, res) => {
   try {
@@ -316,9 +304,7 @@ router.post('/filings/:id/mark-filed', requirePermission('manage_tax'), async (r
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Download JSON (for GST portal upload)
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/filings/:id/download', requirePermission('manage_tax'), async (req, res) => {
   try {

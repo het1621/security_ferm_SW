@@ -8,7 +8,7 @@
 -- ═══════════════════════════════════════════════════════════════════════════
 DROP TABLE IF EXISTS budgets;
 CREATE TABLE IF NOT EXISTS budgets (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
   financial_year VARCHAR(9) NOT NULL,
   budget_type VARCHAR(20) DEFAULT 'annual' CHECK (
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS budgets (
 -- 2. Budget Line Items
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS budget_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   budget_id INTEGER NOT NULL,
   category VARCHAR(50) NOT NULL,
   sub_category VARCHAR(100),
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS budget_items (
 -- 3. Financial Snapshots (monthly KPIs)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS financial_snapshots (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   snapshot_month VARCHAR(7) NOT NULL,
   financial_year VARCHAR(9) NOT NULL,
   
@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS financial_snapshots (
 -- 4. Report Schedules (auto-generate reports)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS report_schedules (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   report_type VARCHAR(30) NOT NULL CHECK (report_type IN (
     'cash_flow', 'variance', 'kpi_dashboard', 'pl_summary', 'balance_sheet'
   )),
@@ -116,6 +116,6 @@ CREATE TABLE IF NOT EXISTS report_schedules (
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 5. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_budget_fy ON budgets(financial_year);
-CREATE INDEX IF NOT EXISTS idx_budget_items_budget ON budget_items(budget_id);
-CREATE INDEX IF NOT EXISTS idx_snapshot_month ON financial_snapshots(snapshot_month);
+CREATE INDEX idx_budget_fy ON budgets(financial_year);
+CREATE INDEX idx_budget_items_budget ON budget_items(budget_id);
+CREATE INDEX idx_snapshot_month ON financial_snapshots(snapshot_month);

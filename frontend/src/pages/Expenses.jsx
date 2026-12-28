@@ -6,7 +6,6 @@ import { format } from 'date-fns';
 import Pagination from '../components/Pagination';
 import TableSkeleton from '../components/TableSkeleton';
 import { useAuth } from '../context/AuthContext';
-import UpdateNotification from '../components/UpdateNotification';
 
 // Categories are now fetched dynamically from the database
 
@@ -46,7 +45,7 @@ export default function Expenses() {
   const [categoryError, setCategoryError] = useState(false);
   const [vendorError, setVendorError] = useState(false);
   const [notification, setNotification] = useState({ show: false, message: '', type: 'success' });
-  
+
   // Payment Modal State
   const [payModalExpense, setPayModalExpense] = useState(null);
   const [payFormData, setPayFormData] = useState({ amount: '', payment_method: 'bank_transfer', payment_date: format(new Date(), 'yyyy-MM-dd'), reference_number: '', notes: '' });
@@ -54,7 +53,7 @@ export default function Expenses() {
   // Reject Modal State
   const [rejectModal, setRejectModal] = useState({ open: false, id: null, reason: '' });
   const [rejecting, setRejecting] = useState(false);
-  
+
   // Approve Modal State
   const [approveModal, setApproveModal] = useState({ open: false, id: null, notes: '' });
   const [approving, setApproving] = useState(false);
@@ -103,7 +102,7 @@ export default function Expenses() {
     }
   };
 
-  useEffect(() => { 
+  useEffect(() => {
     fetchCategories();
     fetchVendors();
   }, []); // Only fetch static data once on mount
@@ -114,7 +113,7 @@ export default function Expenses() {
     const controller = new AbortController();
     fetchExpenses(statusFilter, page, controller.signal);
     return () => controller.abort();
-  }, [statusFilter, page]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [statusFilter, page]);
 
   const handleInputChange = (e) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -141,7 +140,7 @@ export default function Expenses() {
       if (receiptFile) data.append('receipt_file', receiptFile);
 
       await api.post('/expenses', data); // Interceptor handles FormData Content-Type natively now
-      
+
       setIsModalOpen(false);
       showNotification('Expense recorded successfully');
       fetchExpenses();
@@ -235,12 +234,25 @@ export default function Expenses() {
 
   return (
     <div className="space-y-6 animate-fade-in relative">
-      <UpdateNotification 
-        message={notification.message}
-        show={notification.show}
-        type={notification.type}
-        onClose={() => setNotification({ ...notification, show: false })}
-      />
+      {notification.show && (
+        <div
+          role="status"
+          className={`fixed top-4 right-4 z-50 flex items-center gap-3 rounded-lg border px-4 py-3 text-sm font-medium shadow-lg ${notification.type === 'error'
+            ? 'border-red-200 bg-red-50 text-red-700'
+            : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+            }`}
+        >
+          <span>{notification.message}</span>
+          <button
+            type="button"
+            onClick={() => setNotification({ ...notification, show: false })}
+            className="opacity-70 hover:opacity-100"
+            aria-label="Close notification"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
@@ -310,14 +322,33 @@ export default function Expenses() {
                       <div className="text-slate-400 text-xs mt-0.5 flex gap-2 items-center">
                         <span>By {expense.created_by_name}</span>
                         {expense.receipt_url && (
-                          <a 
-                            href={`${getServerBaseUrl()}${expense.receipt_url}`} 
-                            target="_blank" 
-                            rel="noreferrer" 
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                const token = localStorage.getItem('token');
+                                const dlRes = await fetch(`${getServerBaseUrl()}/api/expenses/${expense.id}/receipt`, {
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                  credentials: 'include',
+                                });
+                                if (!dlRes.ok) throw new Error('Download failed');
+                                const blob = await dlRes.blob();
+                                const url = window.URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `expense-receipt-${expense.id}`;
+                                document.body.appendChild(a);
+                                a.click();
+                                window.URL.revokeObjectURL(url);
+                                a.remove();
+                              } catch (err) {
+                                console.error('Receipt download failed:', err);
+                              }
+                            }}
                             className="text-teal-600 hover:underline flex items-center gap-1 ml-2"
                           >
                             <Receipt className="w-3 h-3" /> View Receipt
-                          </a>
+                          </button>
                         )}
                       </div>
                     </td>
@@ -334,15 +365,15 @@ export default function Expenses() {
                       <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-medium capitalize border
                         ${expense.status === 'approved' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
                           expense.status === 'rejected' ? 'bg-red-50 text-red-700 border-red-200' :
-                          expense.status === 'paid' ? 'bg-blue-50 text-blue-700 border-blue-200' :
-                          'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                            expense.status === 'paid' ? 'bg-blue-50 text-blue-700 border-blue-200' :
+                              'bg-amber-50 text-amber-700 border-amber-200'}`}>
                         {expense.status}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-right">
                       <div className="flex justify-end gap-2 flex-wrap">
                         {expense.status !== 'rejected' && expense.status !== 'paid' && (
-                          <button 
+                          <button
                             onClick={() => {
                               setPayModalExpense(expense);
                               setPayFormData({ ...payFormData, amount: expense.amount - (expense.amount_paid || 0) });
@@ -469,27 +500,27 @@ export default function Expenses() {
             <form onSubmit={handlePaySubmit} className="p-6 space-y-4">
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Amount (₹) *</label>
-                <input required type="number" min="0.01" step="0.01" value={payFormData.amount} onChange={e => setPayFormData({...payFormData, amount: e.target.value})} className={inputCls} />
+                <input required type="number" min="0.01" step="0.01" value={payFormData.amount} onChange={e => setPayFormData({ ...payFormData, amount: e.target.value })} className={inputCls} />
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-1">Payment Method *</label>
-                  <select required name="payment_method" value={payFormData.payment_method} onChange={e => setPayFormData({...payFormData, payment_method: e.target.value})} className={inputCls}>
+                  <select required name="payment_method" value={payFormData.payment_method} onChange={e => setPayFormData({ ...payFormData, payment_method: e.target.value })} className={inputCls}>
                     {PAYMENT_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
                   </select>
                 </div>
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-1">Date *</label>
-                  <input required type="date" value={payFormData.payment_date} onChange={e => setPayFormData({...payFormData, payment_date: e.target.value})} className={inputCls} />
+                  <input required type="date" value={payFormData.payment_date} onChange={e => setPayFormData({ ...payFormData, payment_date: e.target.value })} className={inputCls} />
                 </div>
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Reference Number</label>
-                <input type="text" value={payFormData.reference_number} onChange={e => setPayFormData({...payFormData, reference_number: e.target.value})} className={inputCls} placeholder="e.g. UTR / Cheque No" />
+                <input type="text" value={payFormData.reference_number} onChange={e => setPayFormData({ ...payFormData, reference_number: e.target.value })} className={inputCls} placeholder="e.g. UTR / Cheque No" />
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Notes</label>
-                <textarea rows="2" value={payFormData.notes} onChange={e => setPayFormData({...payFormData, notes: e.target.value})} className={inputCls}></textarea>
+                <textarea rows="2" value={payFormData.notes} onChange={e => setPayFormData({ ...payFormData, notes: e.target.value })} className={inputCls}></textarea>
               </div>
               <div className="flex justify-end gap-3 pt-4 mt-4 border-t border-slate-100">
                 <button type="button" onClick={() => setPayModalExpense(null)} className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50">Cancel</button>

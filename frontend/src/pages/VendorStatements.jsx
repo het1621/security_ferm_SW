@@ -1,9 +1,8 @@
 import { useState, useEffect } from 'react';
-import { Building2, FileText, IndianRupee, Printer, TrendingDown, Clock, Search, AlertCircle, ArrowUpRight } from 'lucide-react';
+import { Building2, Printer, Clock, Search, AlertCircle } from 'lucide-react';
 import api from '../services/api';
 import { getServerBaseUrl } from '../utils/apiUrl';
 import { format } from 'date-fns';
-
 export default function VendorStatements() {
   const [vendors, setVendors] = useState([]);
   const [selectedVendorId, setSelectedVendorId] = useState('');
@@ -15,56 +14,40 @@ export default function VendorStatements() {
   const [agencySettings, setAgencySettings] = useState(null);
 
   useEffect(() => {
-    fetchVendors();
-    fetchAgencySettings();
-    fetchAging();
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.get('/vendors');
+        if (!cancelled) setVendors(res.data || []);
+      } catch (err) {
+        console.error(err);
+        if (!cancelled) setError('Failed to load vendors');
+      }
+      try {
+        const res = await api.get('/settings/system/agency_settings');
+        if (!cancelled && res.data) setAgencySettings(JSON.parse(res.data));
+      } catch (err) {
+        console.error('Failed to load agency settings', err);
+      }
+      try {
+        const res = await api.get('/vouchers/aging');
+        if (!cancelled) setAging(res.data || null);
+      } catch (err) {
+        console.error('Failed to load aging', err);
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
-
-  const fetchAgencySettings = async () => {
-    try {
-      const res = await api.get('/settings/system/agency_settings');
-      if (res.data) setAgencySettings(JSON.parse(res.data));
-    } catch (err) {
-      console.error('Failed to load agency settings', err);
-    }
-  };
-
-  useEffect(() => {
-    if (selectedVendorId) {
-      fetchStatement(selectedVendorId);
-    } else {
-      setStatement(null);
-    }
-  }, [selectedVendorId]);
-
-  const fetchAging = async () => {
-    try {
-      const res = await api.get('/vouchers/aging');
-      setAging(res.data || null);
-    } catch (err) {
-      console.error('Failed to load aging', err);
-    }
-  };
-
-  const fetchVendors = async () => {
-    try {
-      const res = await api.get('/vendors');
-      setVendors(res.data || []);
-    } catch (err) {
-      console.error(err);
-      setError('Failed to load vendors');
-    }
-  };
 
   const fetchStatement = async (id) => {
     try {
       setLoading(true);
       setError('');
       const res = await api.get(`/vendors/${id}/statement`);
-      
+
       // Combine expenses and payments into a single ledger
-      const { expenses, payments, total_billed, total_paid, balance_due, vendor } = res.data;
-      
+      const { expenses, total_billed, total_paid, balance_due, vendor } = res.data;
+
       const ledger = expenses.map(e => ({
         id: `exp-${e.id}`,
         date: new Date(e.expense_date),
@@ -112,7 +95,12 @@ export default function VendorStatements() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <select
               value={selectedVendorId}
-              onChange={(e) => setSelectedVendorId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedVendorId(nextId);
+                if (nextId) fetchStatement(nextId);
+                else setStatement(null);
+              }}
               className="w-full pl-9 pr-4 py-2 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-teal-500 focus:border-teal-500 appearance-none shadow-sm"
             >
               <option value="">Select a vendor...</option>

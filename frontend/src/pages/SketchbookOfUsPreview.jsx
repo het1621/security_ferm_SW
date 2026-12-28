@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import gsap from 'gsap';
 import ScrollTrigger from 'gsap/ScrollTrigger';
 
@@ -105,7 +105,7 @@ export default function SketchbookOfUsPreview() {
             key={i}
             className="floating-heart absolute text-pink-200/70 text-3xl opacity-60"
             style={{
-              left: `${Math.random() * 100}%`,
+              left: `${(i * 37 + 11) % 100}%`,
               top: '110vh',
             }}
           >

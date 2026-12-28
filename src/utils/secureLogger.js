@@ -7,7 +7,11 @@
  *                   bank_account_number, token, jwt, otp
  */
 
+const crypto = require('crypto');
 const logger = require('./logger');
+const { getCurrentCompanyId, runWithRequest } = require('../tenancy/tenantContext');
+
+const SAFE_REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 // Fields that must NEVER appear in any log output
 const SENSITIVE_FIELDS = new Set([
@@ -65,20 +69,29 @@ function getSafeBody(req) {
  * Get user info string (id + role, never the JWT itself).
  */
 function getUserInfo(req) {
-  if (!req.user) return 'anonymous';
-  return `uid=${req.user.userId || '?'} role=${req.user.role || '?'}`;
+  const companyId = req.user?.companyId || getCurrentCompanyId();
+  const tenantPart = companyId ? ` cid=${companyId}` : '';
+  const reqPart = req.requestId ? ` rid=${req.requestId}` : '';
+  if (!req.user) return `anonymous${tenantPart}${reqPart}`;
+  return `uid=${req.user.userId || '?'} role=${req.user.role || '?'}${tenantPart}${reqPart}`;
 }
 
 /**
- * Returns an Express middleware that logs requests.
- * - Production: compact format (no body logged)
- * - Development: verbose format with sanitised body
+ * Returns an Express middleware that assigns a request ID, enters request log
+ * context, and logs requests with sensitive fields redacted.
  */
 function createLogger() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   return (req, res, next) => {
     const startTime = Date.now();
+    const inboundId = req.headers['x-request-id'];
+    const requestId =
+      typeof inboundId === 'string' && SAFE_REQUEST_ID_RE.test(inboundId.trim())
+        ? inboundId.trim()
+        : crypto.randomUUID();
+    req.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
 
     // Hook into the response finish event to log after response is sent
     res.on('finish', () => {
@@ -101,7 +114,7 @@ function createLogger() {
       }
     });
 
-    next();
+    return runWithRequest({ requestId }, () => next());
   };
 }
 

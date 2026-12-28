@@ -16,9 +16,7 @@ const { logError } = require('../utils/errorLogger');
 
 router.use(authMiddleware);
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Workflow Rules
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/rules', requirePermission('manage_settings'), async (req, res) => {
   try {
@@ -65,7 +63,7 @@ router.post('/rules', requirePermission('manage_settings'), async (req, res) => 
     const { error, value } = schema.validate(req.body);
     if (error) return res.status(400).json({ success: false, message: error.details[0].message });
 
-    value.created_by = req.user.id;
+    value.created_by = req.user.userId;
     const result = await workflowEngine.createRule(value);
     res.status(201).json({ success: true, data: result });
   } catch (err) {
@@ -118,13 +116,11 @@ router.delete('/rules/:id', requirePermission('manage_settings'), async (req, re
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Notifications
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/notifications', async (req, res) => {
   try {
-    const result = await workflowEngine.getNotifications(req.user.id, req.query);
+    const result = await workflowEngine.getNotifications(req.user.userId, req.query);
     res.json({ success: true, ...result });
   } catch (err) {
     logError({
@@ -153,7 +149,7 @@ router.post('/notifications/:id/read', async (req, res) => {
 
 router.post('/notifications/read-all', async (req, res) => {
   try {
-    await workflowEngine.markAllRead(req.user.id);
+    await workflowEngine.markAllRead(req.user.userId);
     res.json({ success: true });
   } catch (err) {
     logError({
@@ -168,9 +164,7 @@ router.post('/notifications/read-all', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Overdue Scanner
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/scan-overdue', requirePermission('manage_settings'), async (req, res) => {
   try {
@@ -189,11 +183,9 @@ router.post('/scan-overdue', requirePermission('manage_settings'), async (req, r
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Auto-Approval Rules
-// ═══════════════════════════════════════════════════════════════════════════
 
-router.get('/auto-approvals', async (req, res) => {
+router.get('/auto-approvals', requirePermission('manage_settings'), async (req, res) => {
   try {
     const rules = await workflowEngine.getAutoApprovalRules();
     res.json({ success: true, data: rules });
@@ -238,9 +230,7 @@ router.post('/auto-approvals', requirePermission('manage_settings'), async (req,
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Execution Logs
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.get('/logs', requirePermission('manage_settings'), async (req, res) => {
   try {
@@ -259,9 +249,7 @@ router.get('/logs', requirePermission('manage_settings'), async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
 // Manual Rule Execution (testing)
-// ═══════════════════════════════════════════════════════════════════════════
 
 router.post('/execute', requirePermission('manage_settings'), async (req, res) => {
   try {

@@ -1,10 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext';
-import {
-  FileText, Plus, Search, Filter, CheckCircle, XCircle, Clock, Eye,
-  ChevronDown, AlertCircle, Send, RefreshCw
-} from 'lucide-react';
-
+import { Plus, Search, CheckCircle, XCircle, Clock, Eye, AlertCircle, Send, RefreshCw } from 'lucide-react';
 import api from '../services/api';
 
 const VOUCHER_TYPES = [

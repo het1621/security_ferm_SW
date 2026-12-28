@@ -68,23 +68,15 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        const storedRefreshToken = localStorage.getItem('refreshToken');
+        // Refresh token is sent automatically via the HttpOnly cookie
         const { data } = await axios.post(
           `${getBaseURL()}/auth/refresh`,
-          { refreshToken: storedRefreshToken },
-          {
-            withCredentials: true,
-            headers: {
-              'x-refresh-token': storedRefreshToken || ''
-            }
-          }
+          {},
+          { withCredentials: true }
         );
-        
+
         if (data.success && data.token) {
           localStorage.setItem('token', data.token);
-          if (data.refreshToken) {
-            localStorage.setItem('refreshToken', data.refreshToken);
-          }
           api.defaults.headers.common['Authorization'] = 'Bearer ' + data.token;
           originalRequest.headers['Authorization'] = 'Bearer ' + data.token;
           processQueue(null, data.token);
@@ -95,7 +87,6 @@ api.interceptors.response.use(
       } catch (err) {
         processQueue(err, null);
         localStorage.removeItem('token');
-        localStorage.removeItem('refreshToken');
         localStorage.removeItem('user');
         window.dispatchEvent(new Event('auth-error'));
         return Promise.reject(err?.response?.data || err);
@@ -104,7 +95,6 @@ api.interceptors.response.use(
       }
     } else if (error.response?.status === 401) {
       localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
       window.dispatchEvent(new Event('auth-error'));
     }

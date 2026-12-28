@@ -33,11 +33,11 @@ router.post('/', authMiddleware, requirePermission('manage_budgets'), async (req
 
     // H7: Duplicate budget check
     const existing = await query(`
-      SELECT id FROM budgets 
-      WHERE entity_type = $1 AND (entity_id = $2 OR (entity_id IS NULL AND $2 IS NULL))
-        AND (budget_category = $3 OR (budget_category IS NULL AND $3 IS NULL))
-        AND period_start = $4 AND period_end = $5
-    `, [entity_type, parsedEntityId, budget_category || null, period_start, period_end]);
+      SELECT id FROM budgets
+      WHERE entity_type = ? AND (entity_id = ? OR (entity_id IS NULL AND ? IS NULL))
+        AND (budget_category = ? OR (budget_category IS NULL AND ? IS NULL))
+        AND period_start = ? AND period_end = ?
+    `, [entity_type, parsedEntityId, parsedEntityId, budget_category || null, budget_category || null, period_start, period_end]);
     
     if (existing.rows.length > 0) {
       return res.status(400).json({ success: false, message: 'Identical budget already exists for this period' });
@@ -45,13 +45,13 @@ router.post('/', authMiddleware, requirePermission('manage_budgets'), async (req
 
     const insertResult = await query(`
       INSERT INTO budgets (entity_type, entity_id, budget_category, amount, period_start, period_end)
-      VALUES ($1, $2, $3, $4, $5, $6)
+      VALUES (?, ?, ?, ?, ?, ?)
     `, [entity_type, parsedEntityId, budget_category || null, parsedAmount, period_start, period_end]);
 
     const newId = insertResult.insertId;
     if (!newId) return res.status(201).json({ success: true, message: 'Budget created successfully' });
 
-    const newBudget = await query('SELECT * FROM budgets WHERE id = $1', [newId]);
+    const newBudget = await query('SELECT * FROM budgets WHERE id = ?', [newId]);
 
     // H2: Check if retrieve failed
     if (newBudget.rows.length === 0) {
@@ -76,19 +76,19 @@ router.get('/vs-actual', authMiddleware, requirePermission('view_budgets'), asyn
 
     if (entity_type) {
       params.push(entity_type);
-      conditions.push(`b.entity_type = $${params.length}`);
+      conditions.push('b.entity_type = ?');
     }
     if (entity_id) {
       params.push(entity_id);
-      conditions.push(`b.entity_id = $${params.length}`);
+      conditions.push('b.entity_id = ?');
     }
     if (period_start) {
       params.push(period_start);
-      conditions.push(`b.period_start >= $${params.length}`);
+      conditions.push('b.period_start >= ?');
     }
     if (period_end) {
       params.push(period_end);
-      conditions.push(`b.period_end <= $${params.length}`);
+      conditions.push('b.period_end <= ?');
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -134,7 +134,7 @@ router.get('/vs-actual', authMiddleware, requirePermission('view_budgets'), asyn
 // 3. Delete a Budget
 router.delete('/:id', authMiddleware, requirePermission('manage_budgets'), async (req, res, next) => {
   try {
-    const result = await query('DELETE FROM budgets WHERE id = $1', [req.params.id]);
+    const result = await query('DELETE FROM budgets WHERE id = ?', [req.params.id]);
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: 'Budget not found' });
     }

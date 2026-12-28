@@ -39,15 +39,24 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# ─── Local databases (NEVER commit real data) ────────────────────────────────
+# ─── Local databases & backups (NEVER commit real data) ─────────────────────
 *.sqlite
 *.sqlite3
 *.db
 *.db-journal
 *.db-shm
 *.db-wal
+*.backup
+*.bak
+*.dump
+*.sql.gz
+*.sql.zip
+*.enc
 database.sqlite*
 security_agency.db
+auto-backups/
+backups/
+private-uploads/
 
 # ─── User uploads (runtime generated) ───────────────────────────────────────
 uploads/
