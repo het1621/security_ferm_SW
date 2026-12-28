@@ -7,7 +7,7 @@
 -- 1. GST Configuration (company-level settings)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS gst_configurations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   gstin VARCHAR(15) NOT NULL,
   legal_name VARCHAR(200) NOT NULL,
   trade_name VARCHAR(200),
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS gst_configurations (
 -- 2. HSN/SAC Codes Master
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS hsn_sac_codes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   code VARCHAR(8) NOT NULL,
   type VARCHAR(3) NOT NULL CHECK (type IN ('HSN', 'SAC')),
   description VARCHAR(200) NOT NULL,
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS hsn_sac_codes (
 -- 3. Invoice GST Mapping (line-level GST detail per invoice)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS invoice_gst_details (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   invoice_id INTEGER NOT NULL,
   hsn_sac_code VARCHAR(8),
   hsn_sac_id INTEGER,
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS invoice_gst_details (
 -- 4. GSTR Filings (filing records & status)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS gstr_filings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   return_type VARCHAR(10) NOT NULL CHECK (return_type IN ('GSTR1', 'GSTR3B', 'GSTR9')),
   return_period VARCHAR(7) NOT NULL,
   financial_year VARCHAR(9) NOT NULL,
@@ -106,10 +106,10 @@ CREATE TABLE IF NOT EXISTS gstr_filings (
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 5. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_inv_gst_invoice ON invoice_gst_details(invoice_id);
-CREATE INDEX IF NOT EXISTS idx_inv_gst_supply ON invoice_gst_details(supply_type);
-CREATE INDEX IF NOT EXISTS idx_gstr_period ON gstr_filings(return_type, return_period);
-CREATE INDEX IF NOT EXISTS idx_hsn_code ON hsn_sac_codes(code);
+CREATE INDEX idx_inv_gst_invoice ON invoice_gst_details(invoice_id);
+CREATE INDEX idx_inv_gst_supply ON invoice_gst_details(supply_type);
+CREATE INDEX idx_gstr_period ON gstr_filings(return_type, return_period);
+CREATE INDEX idx_hsn_code ON hsn_sac_codes(code);
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 6. Add SAC code and place_of_supply to invoices
@@ -128,7 +128,7 @@ ALTER TABLE clients ADD COLUMN state_code VARCHAR(2);
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 8. Seed Security Industry SAC Codes
 -- ═══════════════════════════════════════════════════════════════════════════
-INSERT OR IGNORE INTO hsn_sac_codes (code, type, description, gst_rate, cgst_rate, sgst_rate, igst_rate) VALUES
+INSERT IGNORE INTO hsn_sac_codes (code, type, description, gst_rate, cgst_rate, sgst_rate, igst_rate) VALUES
   ('998915', 'SAC', 'Security Guard Services', 18.00, 9.00, 9.00, 18.00),
   ('998916', 'SAC', 'Investigation and Detective Services', 18.00, 9.00, 9.00, 18.00),
   ('998917', 'SAC', 'Security Consultancy Services', 18.00, 9.00, 9.00, 18.00),

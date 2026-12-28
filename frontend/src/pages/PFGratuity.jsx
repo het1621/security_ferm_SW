@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Shield, Users, Banknote, TrendingUp, Award, Plus, Zap, Eye, X } from 'lucide-react';
+import { Shield, TrendingUp, Award, Plus, Zap, Eye, X } from 'lucide-react';
 import api from '../services/api';
 import TableSkeleton from '../components/TableSkeleton';
 
@@ -7,7 +7,9 @@ export default function PFGratuity() {
   const [tab, setTab] = useState('pf'); // pf | gratuity
   const [pfAccounts, setPfAccounts] = useState([]);
   const [liabilityReport, setLiabilityReport] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [pfLoading, setPfLoading] = useState(true);
+  const [gratuityLoading, setGratuityLoading] = useState(true);
+  const [error, setError] = useState('');
 
   // Modals
   const [isCreatePfOpen, setIsCreatePfOpen] = useState(false);
@@ -16,34 +18,60 @@ export default function PFGratuity() {
   const [transactions, setTransactions] = useState([]);
   const [pfForm, setPfForm] = useState({ employee_id: '', uan_number: '', pf_number: '' });
   const [submitting, setSubmitting] = useState(false);
+  const [isLoadingDetail, setIsLoadingDetail] = useState(false);
 
-  // Batch Month Modal State
-  const [batchModal, setBatchModal] = useState({ open: false, type: 'pf', month: new Date().toISOString().slice(0, 7) });
+  const prevMonth = new Date(new Date().setMonth(new Date().getMonth() - 1)).toISOString().slice(0, 7);
+  const [batchModal, setBatchModal] = useState({ open: false, type: 'pf', month: prevMonth });
   const [batchProcessing, setBatchProcessing] = useState(false);
+  const [batchResult, setBatchResult] = useState(null);
+
+  const [employeesList, setEmployeesList] = useState([]);
+  
+  useEffect(() => {
+    if (isCreatePfOpen && employeesList.length === 0) {
+      api.get('/employees?limit=1000').then(res => setEmployeesList(res.data.data || [])).catch(() => {});
+    }
+  }, [isCreatePfOpen]);
 
   const fetchPfAccounts = async () => {
     try {
-      setLoading(true);
+      setPfLoading(true);
+      setError('');
       const res = await api.get('/pf-gratuity/pf/accounts?limit=100');
-      setPfAccounts(res.data || []);
-    } catch { setPfAccounts([]); }
-    finally { setLoading(false); }
+      setPfAccounts(res.data.data || []);
+    } catch { 
+      setPfAccounts([]); 
+      setError('Failed to load PF accounts. Please try again.');
+    } finally { 
+      setPfLoading(false); 
+    }
   };
 
   const fetchLiability = async () => {
     try {
-      setLoading(true);
+      setGratuityLoading(true);
+      setError('');
       const res = await api.get('/pf-gratuity/gratuity/liability-report');
-      setLiabilityReport(res.data);
-    } catch { setLiabilityReport(null); }
-    finally { setLoading(false); }
+      setLiabilityReport(res.data.data);
+    } catch { 
+      setLiabilityReport(null); 
+      setError('Failed to load Gratuity liability report. Please try again.');
+    } finally { 
+      setGratuityLoading(false); 
+    }
   };
 
-  useEffect(() => { tab === 'pf' ? fetchPfAccounts() : fetchLiability(); }, [tab]);
+  useEffect(() => { 
+    setError('');
+    tab === 'pf' ? fetchPfAccounts() : fetchLiability(); 
+  }, [tab]);
 
-  const fmt = (v) => `₹${Number(v || 0).toLocaleString('en-IN')}`;
+  const fmt = (v) => {
+    const n = Number(v);
+    return isNaN(n) ? '₹0' : `₹${n.toLocaleString('en-IN')}`;
+  };
 
-  // ─── PF Actions ────────────────────────────────────────────────────────────
+  // PF Actions
 
   const handleCreatePf = async (e) => {
     e.preventDefault();
@@ -55,50 +83,67 @@ export default function PFGratuity() {
         pf_number: pfForm.pf_number || null,
       });
       setIsCreatePfOpen(false);
-      fetchPfAccounts();
-    } catch (err) { alert(err.message || 'Failed'); }
+      setPfForm({ employee_id: '', uan_number: '', pf_number: '' });
+      await fetchPfAccounts();
+    } catch (err) { setError(err.response?.data?.message || err.message || 'Failed to create PF account'); }
     finally { setSubmitting(false); }
   };
 
   const handleBatchPf = () => {
-    setBatchModal({ open: true, type: 'pf', month: new Date().toISOString().slice(0, 7) });
+    setBatchResult(null);
+    setBatchModal({ open: true, type: 'pf', month: prevMonth });
   };
 
   const openViewPf = async (empId) => {
+    setIsViewPfOpen(true);
+    setIsLoadingDetail(true);
+    setSelectedAccount(null);
+    setTransactions([]);
     try {
-      const [accRes, txnRes] = await Promise.all([
+      const [accRes, txnRes] = await Promise.allSettled([
         api.get(`/pf-gratuity/pf/accounts/${empId}`),
         api.get(`/pf-gratuity/pf/transactions/${empId}?limit=24`),
       ]);
-      setSelectedAccount(accRes.data);
-      setTransactions(txnRes.data || []);
-      setIsViewPfOpen(true);
-    } catch (err) { alert('Failed to load PF details'); }
+      
+      if (accRes.status === 'fulfilled') {
+        setSelectedAccount(accRes.value.data.data || accRes.value.data);
+      } else {
+        setError('Failed to load PF account details');
+      }
+      
+      if (txnRes.status === 'fulfilled') {
+        setTransactions(txnRes.value.data.data || []);
+      }
+    } finally { setIsLoadingDetail(false); }
   };
 
-  // ─── Gratuity Actions ─────────────────────────────────────────────────────
+  // Gratuity Actions
 
   const handleBatchAccrue = () => {
-    setBatchModal({ open: true, type: 'gratuity', month: new Date().toISOString().slice(0, 7) });
+    setBatchResult(null);
+    setBatchModal({ open: true, type: 'gratuity', month: prevMonth });
   };
 
   const handleBatchSubmit = async (e) => {
     e.preventDefault();
     if (!batchModal.month) return;
+    if (!window.confirm(`This will process ${batchModal.type === 'pf' ? 'PF' : 'Gratuity'} for all eligible employees for ${batchModal.month}. Are you sure?`)) return;
     setBatchProcessing(true);
+    setBatchResult(null);
     try {
       if (batchModal.type === 'pf') {
         const res = await api.post('/pf-gratuity/pf/batch-process', { payroll_month: batchModal.month });
-        alert(`Processed: ${res.data.processed} | Skipped: ${res.data.skipped} | Errors: ${res.data.errors}`);
-        fetchPfAccounts();
+        setBatchResult(res.data.data);
+        await fetchPfAccounts();
       } else {
         const res = await api.post('/pf-gratuity/gratuity/batch-accrue', { accrual_month: batchModal.month });
-        alert(`Processed: ${res.data.processed} | Skipped: ${res.data.skipped} | Errors: ${res.data.errors}`);
-        fetchLiability();
+        setBatchResult(res.data.data);
+        await fetchLiability();
       }
-      setBatchModal({ ...batchModal, open: false });
+      // Keep modal open to show results
     } catch (err) {
-      alert(err.message || 'Processing failed');
+      setError(err.response?.data?.message || err.message || 'Processing failed');
+      setBatchModal({ ...batchModal, open: false });
     } finally {
       setBatchProcessing(false);
     }
@@ -121,7 +166,7 @@ export default function PFGratuity() {
                 <Zap className="w-4 h-4" /> Batch Process PF
               </button>
               <button onClick={() => { setPfForm({ employee_id: '', uan_number: '', pf_number: '' }); setIsCreatePfOpen(true); }}
-                className="flex items-center gap-2 bg-teal-600 hover:bg-teal-700 text-slate-900 px-4 py-2 rounded-lg">
+                className="flex items-center gap-2 bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 rounded-lg">
                 <Plus className="w-4 h-4" /> New PF Account
               </button>
             </>
@@ -133,6 +178,12 @@ export default function PFGratuity() {
         </div>
       </div>
 
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-4 mb-4">
+          <p className="text-red-500 text-sm font-medium">{error}</p>
+        </div>
+      )}
+
       <div className="flex bg-white rounded-lg p-1 w-fit">
         <button onClick={() => setTab('pf')} className={`px-6 py-2 rounded-lg text-sm transition-colors ${tab === 'pf' ? 'bg-emerald-600 text-slate-900' : 'text-slate-500 hover:text-slate-900'}`}>
           <Shield className="w-4 h-4 inline mr-1" /> Provident Fund
@@ -142,7 +193,7 @@ export default function PFGratuity() {
         </button>
       </div>
 
-      {loading ? <TableSkeleton /> : tab === 'pf' ? (
+      {(pfLoading && tab === 'pf') || (gratuityLoading && tab === 'gratuity') ? <TableSkeleton /> : tab === 'pf' ? (
         /* ═══ PF Accounts Tab ═══ */
         <div className="bg-white shadow-sm border border-slate-200 rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
@@ -153,7 +204,7 @@ export default function PFGratuity() {
                   <th className="text-left p-4 font-medium">UAN</th>
                   <th className="text-right p-4 font-medium">Employee Bal</th>
                   <th className="text-right p-4 font-medium">Employer Bal</th>
-                  <th className="text-right p-4 font-medium">EPS</th>
+                  <th className="text-right p-4 font-medium">Employer EPS</th>
                   <th className="text-right p-4 font-medium">Total</th>
                   <th className="text-right p-4 font-medium">Actions</th>
                 </tr>
@@ -220,7 +271,9 @@ export default function PFGratuity() {
                           <div className="font-medium text-slate-900">{e.full_name}</div>
                           <div className="text-xs text-slate-400">{e.designation}</div>
                         </td>
-                        <td className="p-4 text-center text-slate-900">{e.years_of_service}</td>
+                        <td className="p-4 text-center text-slate-900">
+                          {Math.floor(e.years_of_service)} yrs {Math.round((e.years_of_service % 1) * 12)} mo
+                        </td>
                         <td className="p-4 text-center">
                           {e.is_eligible
                             ? <span className="text-emerald-600 text-xs bg-emerald-500/10 px-2 py-0.5 rounded">Yes</span>
@@ -228,13 +281,25 @@ export default function PFGratuity() {
                         </td>
                         <td className="p-4 text-right text-slate-900">{fmt(e.gratuity_liability)}</td>
                         <td className="p-4 text-right text-emerald-600">{fmt(e.provisioned)}</td>
-                        <td className="p-4 text-right text-red-600">{fmt(e.gap)}</td>
+                        <td className={`p-4 text-right font-medium ${e.gap < 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                          {e.gap < 0 ? `${fmt(Math.abs(e.gap))} short` : `${fmt(e.gap)} excess`}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             </>
+          )}
+          {!liabilityReport && !gratuityLoading && (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center shadow-sm">
+              <Award className="w-12 h-12 text-slate-300 mx-auto mb-4" />
+              <h3 className="text-lg font-bold text-slate-700">No Gratuity Data</h3>
+              <p className="text-slate-500 text-sm mt-1 mb-4">Run batch accrue to generate gratuity provisions.</p>
+              <button onClick={fetchLiability} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-sm transition-colors">
+                Refresh Report
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -249,9 +314,14 @@ export default function PFGratuity() {
             </div>
             <form onSubmit={handleCreatePf} className="space-y-4">
               <div>
-                <label className="block text-sm text-slate-500 mb-1">Employee ID *</label>
-                <input type="number" value={pfForm.employee_id} onChange={e => setPfForm({...pfForm, employee_id: e.target.value})} required
-                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-900" />
+                <label className="block text-sm text-slate-500 mb-1">Employee *</label>
+                <select value={pfForm.employee_id} onChange={e => setPfForm({...pfForm, employee_id: e.target.value})} required
+                  className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-900">
+                  <option value="">Select an employee...</option>
+                  {employeesList.map(emp => (
+                    <option key={emp.id} value={emp.id}>{emp.full_name} ({emp.employee_id})</option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="block text-sm text-slate-500 mb-1">UAN Number</label>
@@ -264,8 +334,8 @@ export default function PFGratuity() {
                   className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-900" />
               </div>
               <div className="flex gap-3">
-                <button type="button" onClick={() => setIsCreatePfOpen(false)} className="flex-1 bg-slate-100 hover:bg-gray-600 text-slate-900 py-2 rounded-lg">Cancel</button>
-                <button type="submit" disabled={submitting} className="flex-1 bg-teal-600 hover:bg-teal-700 text-slate-900 py-2 rounded-lg">
+                <button type="button" onClick={() => { setIsCreatePfOpen(false); setPfForm({ employee_id: '', uan_number: '', pf_number: '' }); }} className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-900 py-2 rounded-lg transition-colors">Cancel</button>
+                <button type="submit" disabled={submitting} className="flex-1 bg-teal-600 hover:bg-teal-700 text-white py-2 rounded-lg transition-colors">
                   {submitting ? 'Creating...' : 'Create'}
                 </button>
               </div>
@@ -282,7 +352,11 @@ export default function PFGratuity() {
               <h2 className="text-lg font-bold text-slate-900">{selectedAccount.full_name} — PF Account</h2>
               <button onClick={() => setIsViewPfOpen(false)} className="text-slate-500 hover:text-slate-900"><X className="w-5 h-5" /></button>
             </div>
-            <div className="p-6 overflow-y-auto space-y-4">
+            {isLoadingDetail ? (
+              <div className="p-12 text-center text-slate-400">Loading details...</div>
+            ) : (
+              <>
+                <div className="p-6 overflow-y-auto space-y-4">
               <div className="grid grid-cols-3 gap-4">
                 <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-3 text-center">
                   <p className="text-xs text-slate-500">Total Balance</p>
@@ -293,8 +367,12 @@ export default function PFGratuity() {
                   <p className="text-lg font-bold text-slate-900">{fmt(selectedAccount.employee_balance)}</p>
                 </div>
                 <div className="bg-slate-900/50 border border-slate-200 rounded-lg p-3 text-center">
-                  <p className="text-xs text-slate-500">Employer + EPS</p>
-                  <p className="text-lg font-bold text-slate-900">{fmt((selectedAccount.employer_balance || 0) + (selectedAccount.eps_balance || 0))}</p>
+                  <p className="text-xs text-slate-500">Employer PF</p>
+                  <p className="text-lg font-bold text-slate-900">{fmt(selectedAccount.employer_balance || 0)}</p>
+                </div>
+                <div className="bg-slate-900/50 border border-slate-200 rounded-lg p-3 text-center" title="Pension corpus, not freely withdrawable">
+                  <p className="text-xs text-slate-500">EPS (Pension)</p>
+                  <p className="text-lg font-bold text-slate-900">{fmt(selectedAccount.eps_balance || 0)}</p>
                 </div>
               </div>
               <div className="bg-slate-900/50 rounded-lg p-3 grid grid-cols-3 gap-4 text-sm">
@@ -306,11 +384,13 @@ export default function PFGratuity() {
               {transactions.length === 0 ? (
                 <p className="text-slate-400 text-sm">No transactions yet.</p>
               ) : (
-                <div className="space-y-2 max-h-60 overflow-y-auto">
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-2 relative shadow-inner">
                   {transactions.map(t => (
                     <div key={t.id} className="flex items-center justify-between bg-white/30 rounded-lg px-3 py-2 text-sm">
                       <div>
-                        <span className="text-slate-900 font-medium">{t.payroll_month}</span>
+                        <span className="text-slate-900 font-medium">
+                          {new Date(t.payroll_month + '-01').toLocaleDateString('en-US', {month: 'short', year: 'numeric'})}
+                        </span>
                         <span className="text-slate-400 ml-2 text-xs capitalize">{t.transaction_type}</span>
                       </div>
                       <div className="text-right">
@@ -319,12 +399,17 @@ export default function PFGratuity() {
                       </div>
                     </div>
                   ))}
+                  {transactions.length === 24 && (
+                    <p className="text-center text-[10px] text-slate-400 pt-2 border-t border-slate-100">Showing latest 24 transactions. Scroll for more.</p>
+                  )}
                 </div>
               )}
             </div>
             <div className="p-4 border-t border-slate-200">
-              <button onClick={() => setIsViewPfOpen(false)} className="w-full bg-slate-100 hover:bg-gray-600 text-slate-900 py-2 rounded-lg">Close</button>
+              <button onClick={() => setIsViewPfOpen(false)} className="w-full bg-slate-100 hover:bg-slate-200 text-slate-900 py-2 rounded-lg transition-colors">Close</button>
             </div>
+          </>
+        )}
           </div>
         </div>
       )}
@@ -353,9 +438,29 @@ export default function PFGratuity() {
                   autoFocus
                 />
               </div>
+              {batchResult && (
+                <div className="mt-4 p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                  <h4 className="font-bold text-slate-700 text-sm">Batch Complete</h4>
+                  <div className="flex gap-4 text-xs font-medium">
+                    <span className="text-emerald-600">Processed: {batchResult.processed}</span>
+                    <span className="text-slate-500">Skipped: {batchResult.skipped}</span>
+                    <span className="text-red-500">Errors: {batchResult.errors}</span>
+                  </div>
+                  {batchResult.details && batchResult.details.filter(d => d.status === 'error').length > 0 && (
+                    <div className="mt-2 pt-2 border-t border-slate-200 max-h-32 overflow-y-auto text-xs">
+                      {batchResult.details.filter(d => d.status === 'error').map((err, idx) => (
+                        <p key={idx} className="text-red-600 mb-1">
+                          <span className="font-bold">{err.employee || 'Unknown'}:</span> {err.error}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              
               <div className="flex justify-end gap-3 pt-4 mt-4 border-t border-slate-100">
-                <button type="button" onClick={() => setBatchModal({ ...batchModal, open: false })} className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50">Cancel</button>
-                <button type="submit" disabled={batchProcessing} className="px-4 py-2 text-sm font-medium text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-50">
+                <button type="button" onClick={() => setBatchModal({ ...batchModal, open: false })} className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50">Close</button>
+                <button type="submit" disabled={batchProcessing || !!batchResult} className="px-4 py-2 text-sm font-medium text-white bg-teal-600 rounded-lg hover:bg-teal-700 disabled:opacity-50">
                   {batchProcessing ? 'Processing...' : 'Run Batch Process'}
                 </button>
               </div>

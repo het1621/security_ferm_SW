@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { FileText, Plus, Search, Download, CreditCard, Clock, X, Mail, Trash2, Zap, Edit } from 'lucide-react';
+import { FileText, Plus, Download, CreditCard, X, Mail, Trash2, Zap, Edit } from 'lucide-react';
 import api from '../services/api';
 import { format } from 'date-fns';
 import Pagination from '../components/Pagination';
@@ -7,7 +7,6 @@ import TableSkeleton from '../components/TableSkeleton';
 import EventInvoiceModal from '../components/EventInvoiceModal';
 import EditInvoiceModal from '../components/EditInvoiceModal';
 import { getApiBaseUrl } from '../utils/apiUrl';
-
 export default function Invoices() {
   const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -99,6 +98,7 @@ export default function Invoices() {
             client_id: client.id,
             billing_period_start: startOfMonth,
             billing_period_end: endOfMonth,
+            tax_type: 'cgst_sgst',
             tax_rate: 18,
             discount_amount: 0,
           });
@@ -112,7 +112,7 @@ export default function Invoices() {
       }
       alert(`Successfully generated ${created} new invoices. Skipped ${skipped} clients that were already billed for this month.`);
       fetchInvoices();
-    } catch (err) {
+    } catch {
       alert('Failed to auto-generate invoices');
     } finally {
       setSubmitting(false);
@@ -179,16 +179,25 @@ export default function Invoices() {
     }
   };
 
-  const handleDownloadPDF = (inv) => {
+  const handleDownloadPDF = async (inv) => {
     try {
-      const token = localStorage.getItem('token');
       const baseUrl = getApiBaseUrl();
-      const url = `${baseUrl}/invoices/${inv.id}/pdf?token=${token}`;
-      // window.open triggers Electron's setWindowOpenHandler -> downloadURL
-      window.open(url, '_blank');
+      const res = await fetch(`${baseUrl}/invoices/${inv.id}/pdf`, {
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Download failed');
+      const blob = await res.blob();
+      const objUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `${inv.invoice_number || 'invoice-' + inv.id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(objUrl);
+      a.remove();
     } catch (err) {
       console.error(err);
-      alert('Failed to trigger PDF download');
+      alert('Failed to download PDF');
     }
   };
 

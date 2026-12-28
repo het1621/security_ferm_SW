@@ -1,10 +1,9 @@
 import { useState, useEffect } from 'react';
-import { FileText, CheckCircle, XCircle, Zap, Clock, Banknote, Search, CheckSquare, X, Eye } from 'lucide-react';
+import { FileText, CheckCircle, XCircle, Zap, Clock, Banknote, CheckSquare, X, Eye } from 'lucide-react';
 import api from '../services/api';
 import Pagination from '../components/Pagination';
 import TableSkeleton from '../components/TableSkeleton';
 import { format } from 'date-fns';
-
 const STATUS_STYLES = {
   draft: 'bg-gray-500/20 text-slate-500 border border-slate-300',
   pending: 'bg-amber-500/20 text-amber-600 border border-amber-500/30',
@@ -22,7 +21,6 @@ export default function Payroll() {
   const [filterMonth, setFilterMonth] = useState(format(new Date(), 'yyyy-MM'));
   const [filterStatus, setFilterStatus] = useState('');
   
-  const [isGenerateOpen, setIsGenerateOpen] = useState(false);
   const [isViewOpen, setIsViewOpen] = useState(false);
   const [isPayOpen, setIsPayOpen] = useState(false);
   const [selectedSlip, setSelectedSlip] = useState(null);
@@ -50,7 +48,7 @@ export default function Payroll() {
 
   useEffect(() => { fetchSlips(); }, [page, filterMonth, filterStatus]);
 
-  // ─── Actions ─────────────────────────────────────────────────────────────────
+  // Actions
 
   const handleBatchGenerate = async () => {
     if (!window.confirm(`Generate all missing salary slips for ${filterMonth}?`)) return;
@@ -110,7 +108,7 @@ export default function Payroll() {
       const res = await api.get(`/salary-slips/${id}`);
       setSelectedSlip(res.data);
       setIsViewOpen(true);
-    } catch (err) {
+    } catch {
       alert('Failed to load slip details');
     }
   };
@@ -121,7 +119,7 @@ export default function Payroll() {
     setIsPayOpen(true);
   };
 
-  // ─── Render ───────────────────────────────────────────────────────────────────
+  // Render
 
   return (
     <div className="space-y-6 animate-fade-in">

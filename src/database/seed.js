@@ -14,22 +14,42 @@
  */
 
 require('dotenv').config();
-const { query, pool, initDB } = require('./connection');
+const { query, withTransaction, initDB } = require('./connection');
 const bcrypt = require('bcryptjs');
-const path = require('path');
-const fs = require('fs');
+
+// OPS-02: Never wipe or seed a non-test/non-dev database unless explicitly confirmed.
+const targetDb = process.env.DB_NAME || '';
+const targetHost = process.env.DB_HOST || '127.0.0.1';
+const allowedHosts = (process.env.SEED_ALLOWED_HOSTS || '127.0.0.1,localhost')
+  .split(',')
+  .map((h) => h.trim().toLowerCase())
+  .filter(Boolean);
 
 if (process.env.NODE_ENV === 'production') {
-  console.error("❌ FATAL: Cannot run seed script in production! It will wipe all client data.");
+  console.error('FATAL: Cannot run seed script in production.');
+  process.exit(1);
+}
+if (process.env.SEED_DESTRUCTIVE !== 'true') {
+  console.error('FATAL: Refusing destructive seed without SEED_DESTRUCTIVE=true.');
+  console.error(`Target DB was: mysql://${targetHost}/${targetDb || '<unset>'}`);
+  process.exit(1);
+}
+if (!/_(test|dev)$/i.test(targetDb)) {
+  console.error(`FATAL: DB_NAME '${targetDb}' must end in _test or _dev for destructive seeding.`);
+  process.exit(1);
+}
+if (!allowedHosts.includes(targetHost.toLowerCase())) {
+  console.error(`FATAL: DB_HOST '${targetHost}' is not in SEED_ALLOWED_HOSTS (${allowedHosts.join(', ')}).`);
   process.exit(1);
 }
 
+console.log(`Seeding target database: mysql://${targetHost}/${targetDb}`);
 await initDB();
 
 
 console.log('🌱 Starting comprehensive database seeding...\n');
 
-// ─── Helpers ──────────────────────────────────────────────────────────
+// Helpers
 const crypto = require('crypto');
 
 function secureRandomFloat() {
@@ -51,7 +71,7 @@ function randomDate(start, end) {
 }
 function daysInMonth(year, month) { return new Date(year, month, 0).getDate(); }
 
-// ─── Data Arrays ─────────────────────────────────────────────────────
+// Data Arrays
 const firstNames = ['Rajesh', 'Sunil', 'Vijay', 'Anil', 'Mukesh', 'Dinesh', 'Ramesh', 'Mahesh', 'Pravin', 'Sanjay',
   'Hitesh', 'Nilesh', 'Bharat', 'Kiran', 'Ashok', 'Gopal', 'Mohan', 'Ravi', 'Deepak', 'Ajay',
   'Kishan', 'Manish', 'Nitin', 'Paresh', 'Yogesh', 'Harsh', 'Kamlesh', 'Jayesh', 'Suresh', 'Naresh',
@@ -93,7 +113,7 @@ const expenseDescriptions = {
 
 const paymentMethods = ['cash', 'cheque', 'bank_transfer', 'upi', 'card'];
 
-// ─── 1. CLEAR EXISTING DATA ──────────────────────────────────────────
+// 1. CLEAR EXISTING DATA
 console.log('🗑️  Clearing existing seed data...');
 await query('SET FOREIGN_KEY_CHECKS = 0');
 await query('TRUNCATE TABLE payments');
@@ -118,7 +138,7 @@ await query(
   ['Admin User', 'admin@test.com', adminPassword, 'admin']
 );
 
-// ─── 2. ENSURE SALARY STRUCTURES EXIST ───────────────────────────────
+// 2. ENSURE SALARY STRUCTURES EXIST
 console.log('💰 Ensuring salary structures...');
 const existingStructures = (await query('SELECT COUNT(*) as c FROM salary_structures')).rows[0];
 if (existingStructures.c === 0) {
@@ -132,7 +152,7 @@ if (existingStructures.c === 0) {
 }
 const salaryStructures = (await query('SELECT id, base_salary, dearness_allowance, house_rent_allowance, other_allowances, pf_percentage FROM salary_structures WHERE is_active = 1')).rows;
 
-// ─── 3. INSERT 50 CLIENTS ────────────────────────────────────────────
+// 3. INSERT 50 CLIENTS
 console.log('🏢 Creating 20 clients...');
 const insertClient = `
   INSERT INTO clients (name, address, city, state, postal_code, email, phone, contact_person, gst_number, 
@@ -144,41 +164,34 @@ const usedNames = new Set();
 const clientIds = [];
 
 async function insertClientsTransaction() {
-  await query('START TRANSACTION');
-  try {
-    
-  for (let i = 0; i < 20; i++) {
-    let name;
-    do {
-      name = `${randomPick(societyPrefixes)} ${randomPick(societySuffixes)}`;
-    } while (usedNames.has(name));
-    usedNames.add(name);
+  await withTransaction(async (tx) => {
+    for (let i = 0; i < 20; i++) {
+      let name;
+      do {
+        name = `${randomPick(societyPrefixes)} ${randomPick(societySuffixes)}`;
+      } while (usedNames.has(name));
+      usedNames.add(name);
 
-    const area = randomPick(areas);
-    const address = `${randomInt(1, 200)}, ${area}`;
-    const postalCode = `38${randomInt(1000, 9999).toString().padStart(4, '0').slice(0, 4)}`;
-    const contactPerson = `${randomPick(firstNames)} ${randomPick(lastNames)}`;
-    const phone = `9${randomInt(700000000, 999999999)}`;
-    const email = `${name.toLowerCase().replace(/\s+/g, '.')}@gmail.com`;
-    const gst = Math.random() > 0.4 ? `24${randomPick(['AABCT', 'AADCS', 'AAGCM', 'AAHCP', 'AALCK'])}${randomInt(1000, 9999)}${randomPick(['A', 'B', 'C'])}1Z${randomInt(1, 9)}` : null;
-    const contractStart = randomDate(new Date('2024-06-01'), new Date('2025-12-01'));
-    const monthlyRate = randomInt(20, 120) * 1000; // 20k to 120k
-    const billingCycle = randomPick([1, 1, 1, 2, 3]); // mostly monthly
+      const area = randomPick(areas);
+      const address = `${randomInt(1, 200)}, ${area}`;
+      const postalCode = `38${randomInt(1000, 9999).toString().padStart(4, '0').slice(0, 4)}`;
+      const contactPerson = `${randomPick(firstNames)} ${randomPick(lastNames)}`;
+      const phone = `9${randomInt(700000000, 999999999)}`;
+      const email = `${name.toLowerCase().replace(/\s+/g, '.')}@gmail.com`;
+      const gst = Math.random() > 0.4 ? `24${randomPick(['AABCT', 'AADCS', 'AAGCM', 'AAHCP', 'AALCK'])}${randomInt(1000, 9999)}${randomPick(['A', 'B', 'C'])}1Z${randomInt(1, 9)}` : null;
+      const contractStart = randomDate(new Date('2024-06-01'), new Date('2025-12-01'));
+      const monthlyRate = randomInt(20, 120) * 1000;
+      const billingCycle = randomPick([1, 1, 1, 2, 3]);
 
-    const info = await query(insertClient, [name, address, 'Ahmedabad', 'Gujarat', postalCode, email, phone, contactPerson, gst, contractStart, monthlyRate, billingCycle]);
-    clientIds.push(info.insertId);
-  }
-
-    await query('COMMIT');
-  } catch (err) {
-    await query('ROLLBACK');
-    throw err;
-  }
+      const info = await tx.query(insertClient, [name, address, 'Ahmedabad', 'Gujarat', postalCode, email, phone, contactPerson, gst, contractStart, monthlyRate, billingCycle]);
+      clientIds.push(info.insertId);
+    }
+  });
 }
 await insertClientsTransaction();
 console.log(`   ✅ ${clientIds.length} clients created`);
 
-// ─── 4. INSERT 100 EMPLOYEES ─────────────────────────────────────────
+// 4. INSERT 100 EMPLOYEES
 console.log('👷 Creating 20 employees...');
 const insertEmployee = `
   INSERT INTO employees (employee_id, full_name, phone, email, date_of_birth, address, city, 
@@ -190,58 +203,50 @@ const insertEmployee = `
 
 const employeeIds = [];
 async function insertEmployeesTransaction() {
-  await query('START TRANSACTION');
-  try {
-    
-  for (let i = 0; i < 20; i++) {
-    const empNum = (i + 1).toString().padStart(3, '0');
-    const empId = `EMP-${empNum}`;
-    const firstName = randomPick(firstNames);
-    const lastName = randomPick(lastNames);
-    const fullName = `${firstName} ${lastName}`;
-    const phone = `9${randomInt(700000000, 999999999)}`;
-    const email = `${firstName.toLowerCase()}.${lastName.toLowerCase()}${randomInt(1, 99)}@gmail.com`;
-    const dob = randomDate(new Date('1975-01-01'), new Date('2002-12-31'));
-    const address = `${randomInt(1, 500)}, ${randomPick(areas)}, Ahmedabad`;
-    const aadhar = `${randomInt(1000, 9999)}${randomInt(1000, 9999)}${randomInt(1000, 9999)}`;
-    const pan = `${randomPick(['A','B','C','D','E'])}${randomPick(['A','B','C','D','E'])}${randomPick(['P','R','S','T'])}${randomPick(['P','S','K','M'])}${randomInt(1000, 9999)}${randomPick(['A','B','C','D','E','F','G','H','J','K'])}`;
-    const bankAcc = `${randomInt(10000000, 99999999)}${randomInt(1000, 9999)}`;
-    const ifsc = `${randomPick(['SBIN', 'HDFC', 'ICIC', 'BARB', 'PUNB', 'BKID', 'UTIB'])}0${randomInt(100000, 999999)}`;
-    const bankName = randomPick(['State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Bank of Baroda', 'Punjab National Bank', 'Bank of India', 'Axis Bank', 'Kotak Mahindra Bank']);
-    const joiningDate = randomDate(new Date('2023-01-01'), new Date('2026-01-01'));
-    const designation = i < 5 ? 'Supervisor' : i < 15 ? 'Head Guard' : i < 35 ? 'Senior Guard' : randomPick(['Watchman', 'Night Guard', 'Gate Guard']);
-    
-    // Match salary structure to designation
-    let ssId;
-    if (designation === 'Supervisor') ssId = salaryStructures.find(s => s.base_salary >= 35000)?.id || salaryStructures[salaryStructures.length - 1].id;
-    else if (designation === 'Head Guard') ssId = salaryStructures.find(s => s.base_salary >= 28000 && s.base_salary < 35000)?.id || salaryStructures[2]?.id || salaryStructures[0].id;
-    else if (designation === 'Senior Guard') ssId = salaryStructures.find(s => s.base_salary >= 22000 && s.base_salary < 28000)?.id || salaryStructures[1]?.id || salaryStructures[0].id;
-    else ssId = salaryStructures[0].id;
+  await withTransaction(async (tx) => {
+    for (let i = 0; i < 20; i++) {
+      const empNum = (i + 1).toString().padStart(3, '0');
+      const empId = `EMP-${empNum}`;
+      const firstName = randomPick(firstNames);
+      const lastName = randomPick(lastNames);
+      const fullName = `${firstName} ${lastName}`;
+      const phone = `9${randomInt(700000000, 999999999)}`;
+      const email = `${firstName.toLowerCase()}.${lastName.toLowerCase()}${randomInt(1, 99)}@gmail.com`;
+      const dob = randomDate(new Date('1975-01-01'), new Date('2002-12-31'));
+      const address = `${randomInt(1, 500)}, ${randomPick(areas)}, Ahmedabad`;
+      const aadhar = `${randomInt(1000, 9999)}${randomInt(1000, 9999)}${randomInt(1000, 9999)}`;
+      const pan = `${randomPick(['A','B','C','D','E'])}${randomPick(['A','B','C','D','E'])}${randomPick(['P','R','S','T'])}${randomPick(['P','S','K','M'])}${randomInt(1000, 9999)}${randomPick(['A','B','C','D','E','F','G','H','J','K'])}`;
+      const bankAcc = `${randomInt(10000000, 99999999)}${randomInt(1000, 9999)}`;
+      const ifsc = `${randomPick(['SBIN', 'HDFC', 'ICIC', 'BARB', 'PUNB', 'BKID', 'UTIB'])}0${randomInt(100000, 999999)}`;
+      const bankName = randomPick(['State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Bank of Baroda', 'Punjab National Bank', 'Bank of India', 'Axis Bank', 'Kotak Mahindra Bank']);
+      const joiningDate = randomDate(new Date('2023-01-01'), new Date('2026-01-01'));
+      const designation = i < 5 ? 'Supervisor' : i < 15 ? 'Head Guard' : i < 35 ? 'Senior Guard' : randomPick(['Watchman', 'Night Guard', 'Gate Guard']);
 
-    const assignedClient = randomPick(clientIds);
-    const emergName = `${randomPick(firstNames)} ${lastName}`;
-    const emergPhone = `9${randomInt(700000000, 999999999)}`;
+      let ssId;
+      if (designation === 'Supervisor') ssId = salaryStructures.find(s => s.base_salary >= 35000)?.id || salaryStructures[salaryStructures.length - 1].id;
+      else if (designation === 'Head Guard') ssId = salaryStructures.find(s => s.base_salary >= 28000 && s.base_salary < 35000)?.id || salaryStructures[2]?.id || salaryStructures[0].id;
+      else if (designation === 'Senior Guard') ssId = salaryStructures.find(s => s.base_salary >= 22000 && s.base_salary < 28000)?.id || salaryStructures[1]?.id || salaryStructures[0].id;
+      else ssId = salaryStructures[0].id;
 
-    try {
-      const info = await query(insertEmployee, [empId, fullName, phone, email, dob, address, 'Ahmedabad',
-        aadhar, pan, bankAcc, ifsc, bankName, fullName,
-        joiningDate, designation, ssId, assignedClient, emergName, emergPhone]);
-      employeeIds.push(info.insertId);
-    } catch (e) {
-      // skip duplicates
+      const assignedClient = randomPick(clientIds);
+      const emergName = `${randomPick(firstNames)} ${lastName}`;
+      const emergPhone = `9${randomInt(700000000, 999999999)}`;
+
+      try {
+        const info = await tx.query(insertEmployee, [empId, fullName, phone, email, dob, address, 'Ahmedabad',
+          aadhar, pan, bankAcc, ifsc, bankName, fullName,
+          joiningDate, designation, ssId, assignedClient, emergName, emergPhone]);
+        employeeIds.push(info.insertId);
+      } catch (e) {
+        // skip duplicates
+      }
     }
-  }
-
-    await query('COMMIT');
-  } catch (err) {
-    await query('ROLLBACK');
-    throw err;
-  }
+  });
 }
 await insertEmployeesTransaction();
 console.log(`   ✅ ${employeeIds.length} employees created`);
 
-// ─── 5. ATTENDANCE RECORDS (Jan 2026 – Jul 2026) ────────────────────
+// 5. ATTENDANCE RECORDS (Jan 2026 – Jul 2026)
 console.log('📋 Creating attendance records (Jan–Jul 2026)...');
 const insertAttendance = `
   INSERT IGNORE INTO attendance (employee_id, client_id, attendance_date, check_in_time, check_out_time, hours_worked, status, created_by)
@@ -325,7 +330,7 @@ async function insertAttendanceTransaction() {
 await insertAttendanceTransaction();
 console.log(`   ✅ ${totalAttendance} attendance records created`);
 
-// ─── 6. PAYROLL RECORDS (Jan – Jun 2026) ─────────────────────────────
+// 6. PAYROLL RECORDS (Jan – Jun 2026)
 console.log('💵 Creating payroll records (Jan–Jun 2026)...');
 const insertPayroll = `
   INSERT INTO payroll (employee_id, payroll_month, days_in_month, days_worked, days_absent, days_leave,
@@ -415,7 +420,7 @@ async function insertPayrollTransaction() {
 await insertPayrollTransaction();
 console.log(`   ✅ ${totalPayroll} payroll records created`);
 
-// ─── 7. INVOICES (Jan – Jul 2026) ───────────────────────────────────
+// 7. INVOICES (Jan – Jul 2026)
 console.log('📄 Creating invoices (Jan–Jul 2026)...');
 const insertInvoice = `
   INSERT INTO invoices (invoice_number, client_id, invoice_date, due_date, 
@@ -532,7 +537,7 @@ await query(`INSERT INTO invoice_counters (fiscal_year, last_number, updated_at)
 console.log(`   ✅ ${totalInvoices} invoices created`);
 console.log(`   ✅ ${totalPayments} payment records created`);
 
-// ─── 8. EXPENSES (Jan – Jul 2026) ───────────────────────────────────
+// 8. EXPENSES (Jan – Jul 2026)
 console.log('💸 Creating expense records...');
 let totalExpenses = 0;
 async function insertExpenses() {
@@ -567,7 +572,7 @@ async function insertExpenses() {
 await insertExpenses();
 console.log(`   ✅ ${totalExpenses} expense records created`);
 
-// ─── SUMMARY ─────────────────────────────────────────────────────────
+// SUMMARY
 console.log('\n════════════════════════════════════════');
 console.log('   🌱 SEEDING COMPLETE!');
 console.log('════════════════════════════════════════');

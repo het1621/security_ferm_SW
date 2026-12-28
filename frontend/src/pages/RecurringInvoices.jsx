@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { RefreshCw, Plus, Search, Pause, Play, Zap, Clock, X, Calendar, DollarSign, TrendingUp, History } from 'lucide-react';
+import { RefreshCw, Plus, Pause, Play, Zap, X, Calendar, DollarSign, History } from 'lucide-react';
 import api from '../services/api';
 import { format } from 'date-fns';
 import Pagination from '../components/Pagination';
@@ -41,7 +41,7 @@ export default function RecurringInvoices() {
     end_date: '', auto_generate: true, reminder_days: '5', invoice_description: '', invoice_notes: '',
   });
 
-  // ─── Data Fetching ──────────────────────────────────────────────────────────
+  // Data Fetching
 
   const fetchRecurring = async () => {
     try {
@@ -77,7 +77,7 @@ export default function RecurringInvoices() {
 
   useEffect(() => { fetchRecurring(); fetchStats(); }, [page, filterStatus]);
 
-  // ─── Actions ────────────────────────────────────────────────────────────────
+  // Actions
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -151,7 +151,7 @@ export default function RecurringInvoices() {
     try {
       const res = await api.get(`/recurring-invoices/${recurring.id}/history`);
       setHistory(res.data || []);
-    } catch (err) {
+    } catch {
       setHistory([]);
     }
     setIsHistoryOpen(true);
@@ -173,7 +173,7 @@ export default function RecurringInvoices() {
     setForm(prev => ({ ...prev, [name]: type === 'checkbox' ? checked : value }));
   };
 
-  // ─── Render ─────────────────────────────────────────────────────────────────
+  // Render
 
   return (
     <div className="space-y-6">

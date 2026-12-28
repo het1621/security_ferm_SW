@@ -20,9 +20,7 @@ class GratuityCalculator {
   static MIN_YEARS = 5;           // Minimum years for eligibility
   static DIVISOR = 26;            // Working days in a month
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Pure Calculation (no DB)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Calculate gratuity amount.
@@ -36,13 +34,15 @@ class GratuityCalculator {
     const basicPlusDa = D(lastBasic).plus(lastDA);
     const yrs = D(years);
 
-    // Formula: (Basic + DA) × 15 × Years / 26
-    // Simplified: (Basic + DA) × Years / 26 × 15
-    // Standard formula uses 15 days per year
+    // Statutory formula: (Basic + DA) × 15 days per month × Years / 26 working days per month
     const gratuity = basicPlusDa.times(15).times(yrs).dividedBy(GratuityCalculator.DIVISOR).toDecimalPlaces(2);
 
     const capped = Decimal.min(gratuity, GratuityCalculator.GRATUITY_CAP);
-    const isEligible = years >= GratuityCalculator.MIN_YEARS;
+    const isEligible = Math.floor(years) >= GratuityCalculator.MIN_YEARS;
+    
+    const monthlyProvision = (!isEligible || yrs.lte(0)) 
+                             ? 0 
+                             : capped.dividedBy(yrs.times(12)).toDecimalPlaces(2);
 
     return {
       last_drawn_basic: this._toFloat(D(lastBasic)),
@@ -53,20 +53,18 @@ class GratuityCalculator {
       calculated_amount: this._toFloat(gratuity),
       capped_amount: this._toFloat(capped),
       is_capped: gratuity.greaterThan(GratuityCalculator.GRATUITY_CAP),
-      monthly_provision: this._toFloat(capped.dividedBy(yrs.greaterThan(0) ? yrs.times(12) : 1).toDecimalPlaces(2)),
+      monthly_provision: this._toFloat(monthlyProvision),
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Employee Gratuity Estimate
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getEmployeeEstimate(employeeId) {
     const result = await query(
       `SELECT e.*, ss.base_salary, ss.dearness_allowance
        FROM employees e
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE e.id = $1`,
+       WHERE e.id = ?`,
       [employeeId]
     );
     if (result.rows.length === 0) throw new Error('Employee not found');
@@ -85,16 +83,15 @@ class GratuityCalculator {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Monthly Accrual (Provisioning)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async processMonthlyAccrual(employeeId, accrualMonth) {
+    if (!/^\d{4}-\d{2}$/.test(accrualMonth)) throw new Error('Invalid month format');
     const result = await query(
       `SELECT e.*, ss.base_salary, ss.dearness_allowance
        FROM employees e
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE e.id = $1 AND e.is_active = 1`,
+       WHERE e.id = ? AND e.is_active = 1`,
       [employeeId]
     );
     if (result.rows.length === 0) throw new Error('Active employee not found');
@@ -102,7 +99,7 @@ class GratuityCalculator {
 
     // Check duplicate
     const existing = await query(
-      `SELECT id FROM gratuity_accruals WHERE employee_id = $1 AND accrual_month = $2`,
+      `SELECT id FROM gratuity_accruals WHERE employee_id = ? AND accrual_month = ?`,
       [employeeId, accrualMonth]
     );
     if (existing.rows.length > 0) throw new Error(`Accrual already recorded for ${accrualMonth}`);
@@ -112,7 +109,7 @@ class GratuityCalculator {
 
     // Get cumulative
     const cumResult = await query(
-      `SELECT COALESCE(SUM(monthly_provision), 0) as cum FROM gratuity_accruals WHERE employee_id = $1`,
+      `SELECT COALESCE(SUM(monthly_provision), 0) as cum FROM gratuity_accruals WHERE employee_id = ?`,
       [employeeId]
     );
     const cumulative = parseFloat(cumResult.rows[0].cum) + gratuity.monthly_provision;
@@ -120,7 +117,7 @@ class GratuityCalculator {
     await query(
       `INSERT INTO gratuity_accruals (employee_id, accrual_month, basic_plus_da, years_of_service,
        gratuity_amount, monthly_provision, cumulative_provision, is_eligible)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         employeeId, accrualMonth, gratuity.basic_plus_da, years,
         gratuity.capped_amount, gratuity.monthly_provision, cumulative,
@@ -146,7 +143,7 @@ class GratuityCalculator {
     for (const emp of employees.rows) {
       try {
         const existing = await query(
-          `SELECT id FROM gratuity_accruals WHERE employee_id = $1 AND accrual_month = $2`,
+          `SELECT id FROM gratuity_accruals WHERE employee_id = ? AND accrual_month = ?`,
           [emp.id, accrualMonth]
         );
         if (existing.rows.length > 0) { skipped++; continue; }
@@ -159,16 +156,14 @@ class GratuityCalculator {
     return { processed, skipped, errors, total: employees.rows.length };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Gratuity Payout (on separation)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async createPayout(employeeId, separationDate, separationReason) {
     const result = await query(
       `SELECT e.*, ss.base_salary, ss.dearness_allowance
        FROM employees e
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE e.id = $1`,
+       WHERE e.id = ?`,
       [employeeId]
     );
     if (result.rows.length === 0) throw new Error('Employee not found');
@@ -185,7 +180,7 @@ class GratuityCalculator {
       `INSERT INTO gratuity_payouts 
         (employee_id, last_drawn_basic, last_drawn_da, years_of_service,
          calculated_amount, capped_amount, separation_date, separation_reason)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         employeeId, emp.base_salary || 0, emp.dearness_allowance || 0,
         years, gratuity.calculated_amount, gratuity.capped_amount,
@@ -194,7 +189,7 @@ class GratuityCalculator {
     );
 
     const payout = await query(
-      `SELECT * FROM gratuity_payouts WHERE employee_id = $1 ORDER BY id DESC LIMIT 1`,
+      `SELECT * FROM gratuity_payouts WHERE employee_id = ? ORDER BY id DESC LIMIT 1`,
       [employeeId]
     );
     return payout.rows[0];
@@ -202,38 +197,44 @@ class GratuityCalculator {
 
   async approvePayout(payoutId, userId) {
     await query(
-      `UPDATE gratuity_payouts SET status = 'approved', approved_by = $1,
+      `UPDATE gratuity_payouts SET status = 'approved', approved_by = ?,
        approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 AND status = 'pending'`,
+       WHERE id = ? AND status = 'pending'`,
       [userId, payoutId]
     );
-    const result = await query(`SELECT * FROM gratuity_payouts WHERE id = $1`, [payoutId]);
+    const result = await query(`SELECT * FROM gratuity_payouts WHERE id = ?`, [payoutId]);
+    if (result.rows.length) {
+      await query(
+        `INSERT INTO audit_logs (table_name, record_id, action, changed_by, old_values, new_values)
+         VALUES ('gratuity_payouts', ?, 'APPROVE_PAYOUT', ?, '{}', '{"status":"approved"}')`
+         , [payoutId, userId]
+      ).catch(() => logger.warn('Audit log insert failed for gratuity_payouts'));
+    }
     return result.rows[0];
   }
 
   async markPayoutPaid(payoutId, paymentDetails = {}) {
     await query(
       `UPDATE gratuity_payouts SET status = 'paid', payment_date = CURRENT_DATE,
-       payment_method = $1, transaction_reference = $2, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3 AND status = 'approved'`,
+       payment_method = ?, transaction_reference = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'approved'`,
       [paymentDetails.payment_method || 'bank_transfer',
        paymentDetails.transaction_reference || null, payoutId]
     );
-    const result = await query(`SELECT * FROM gratuity_payouts WHERE id = $1`, [payoutId]);
+    const result = await query(`SELECT * FROM gratuity_payouts WHERE id = ?`, [payoutId]);
     return result.rows[0];
   }
 
   async getPayouts(filters = {}) {
     const { employee_id, status, page = 1, limit = 50 } = filters;
-    let conditions = [];
-    let params = [];
-    let pc = 1;
+    const conditions = [];
+    const params = [];
 
-    if (employee_id) { conditions.push(`gp.employee_id = $${pc}`); params.push(employee_id); pc++; }
-    if (status) { conditions.push(`gp.status = $${pc}`); params.push(status); pc++; }
+    if (employee_id) { conditions.push('gp.employee_id = ?'); params.push(employee_id); }
+    if (status) { conditions.push('gp.status = ?'); params.push(status); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT gp.*, e.full_name, e.employee_id as emp_code, e.designation
@@ -241,16 +242,14 @@ class GratuityCalculator {
        JOIN employees e ON gp.employee_id = e.id
        ${where}
        ORDER BY gp.created_at DESC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     return { data: result.rows };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Liability Report
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getLiabilityReport() {
     const result = await query(
@@ -272,6 +271,7 @@ class GratuityCalculator {
       totalLiability += gratuity.capped_amount;
       return {
         ...emp,
+        date_of_joining: emp.date_of_joining ? new Date(emp.date_of_joining).toLocaleDateString('en-IN') : null,
         years_of_service: years,
         is_eligible: gratuity.is_eligible,
         gratuity_liability: gratuity.capped_amount,

@@ -1,326 +1,175 @@
-const logger = require('../utils/logger.js');
-const mysql = require('mysql2/promise');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const mysql = require('mysql2/promise');
+const logger = require('../utils/logger.js');
 const { runMigrations } = require('./migrationRunner');
+const { getTenantContext, isMultiTenantEnabled } = require('../tenancy/tenantContext');
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MySQL Connection Pool
-// ─────────────────────────────────────────────────────────────────────────────
-const poolConfig = {
-  host:               process.env.DB_HOST     || '127.0.0.1',
-  port:               parseInt(process.env.DB_PORT || '3306'),
-  user:               process.env.DB_USER     || 'root',
-  password:           process.env.DB_PASSWORD || '',
-  database:           process.env.DB_NAME     || 'security_firm_db',
-  waitForConnections: true,
-  connectionLimit:    20,
-  queueLimit:         0,
-  connectTimeout:     10000,
-  enableKeepAlive:    true,
-  keepAliveInitialDelay: 0,
-  timezone:           '+05:30',
-  charset:            'utf8mb4',
-  multipleStatements: true,
-  dateStrings:        true,
-};
+// Build config lazily so dotenv.config() and test env overrides take effect first.
+function getPoolConfig() {
+  return {
+    host:                  process.env.DB_HOST     || '127.0.0.1',
+    port:                  parseInt(process.env.DB_PORT || '3306', 10),
+    user:                  process.env.DB_USER,
+    password:              process.env.DB_PASSWORD,
+    database:              process.env.DB_NAME     || 'security_firm_db',
+    waitForConnections:    true,
+    connectionLimit:       20,
+    queueLimit:            0,
+    connectTimeout:        10000,
+    enableKeepAlive:       true,
+    keepAliveInitialDelay: 0,
+    timezone:              '+05:30',
+    charset:               'utf8mb4',
+    multipleStatements:    false,
+    dateStrings:           true,
+  };
+}
 
 let pool = null;
 
-async function initPool() {
-  // Idempotent — skip if pool already created
-  if (pool) return true;
+function normalizeParams(params = []) {
+  return params.map((p) => {
+    if (typeof p === 'boolean') return p ? 1 : 0;
+    if (p instanceof Date) return p.toISOString().slice(0, 19).replace('T', ' ');
+    if (p === undefined) return null;
+    return p;
+  });
+}
 
+function formatResult(resultRows) {
+  if (Array.isArray(resultRows)) {
+    return { rows: resultRows, rowCount: resultRows.length, insertId: 0 };
+  }
+  if (resultRows && typeof resultRows === 'object') {
+    return {
+      rows: [],
+      rowCount: resultRows.affectedRows || 0,
+      insertId: resultRows.insertId || 0,
+    };
+  }
+  return { rows: [], rowCount: 0, insertId: 0 };
+}
+
+async function executeOn(executor, sql, params = []) {
+  const start = Date.now();
+  const mappedParams = normalizeParams(params);
   try {
-    pool = mysql.createPool(poolConfig);
-
-    pool.on('error', (err) => {
-      logger.error('❌ Unexpected MySQL pool error:', err.message);
-      if (err.code === 'PROTOCOL_CONNECTION_LOST') {
-        logger.error('Database connection was closed.');
-      }
-      if (err.code === 'ER_CON_COUNT_ERROR') {
-        logger.error('Database has too many connections.');
-      }
-      if (err.code === 'ECONNREFUSED') {
-        logger.error('Database connection was refused.');
-      }
-    });
-
-    pool.on('connection', (connection) => {
-      connection.query("SET SESSION sql_mode=(SELECT CONCAT(@@sql_mode,',PIPES_AS_CONCAT'))");
-    });
-
-    const conn = await pool.getConnection();
-    logger.info('✅ MySQL connected successfully to ' + poolConfig.host + ':' + poolConfig.port + '/' + poolConfig.database);
-    conn.release();
-    return true;
+    // Use query() rather than execute() when there are no bound params, or for DDL/LIMIT compatibility;
+    // mysql2 safely escapes values with query(sql, params) when prepared statements reject JS ints in LIMIT.
+    const [resultRows] = await executor.query(sql, mappedParams);
+    const duration = Date.now() - start;
+    if (duration > 1000) {
+      logger.warn('Slow query detected:', { duration, query: sql.slice(0, 120) });
+    }
+    return formatResult(resultRows);
   } catch (err) {
-    logger.error('❌ MySQL connection failed:', err.message);
+    logger.error('Database query error:', { message: err.message, code: err.code, query: sql.slice(0, 160) });
     throw err;
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SQLite-to-MySQL SQL Adapter
-// Converts SQLite-specific syntax used throughout all routes to MySQL syntax.
-// This runs at query time so no route files need to be changed.
-// ─────────────────────────────────────────────────────────────────────────────
-function adaptSqlForMySQL(sql) {
-  let q = sql;
-
-  // Boolean literals → MySQL integer equivalents
-  q = q.replace(/=\s*true\b/gi, '= 1');
-  q = q.replace(/=\s*false\b/gi, '= 0');
-
-  // 1. strftime('%Y-%m', col) → DATE_FORMAT(col, '%Y-%m')
-  q = q.replace(/strftime\s*\(\s*'%Y-%m'\s*,\s*([^)]+)\)/gi, "DATE_FORMAT($1, '%Y-%m')");
-
-  // 2. strftime('%Y', col) → YEAR(col)  — must come before generic strftime
-  q = q.replace(/strftime\s*\(\s*'%Y'\s*,\s*([^)]+)\)/gi, 'YEAR($1)');
-
-  // 3. strftime('%m', col) → MONTH(col)
-  q = q.replace(/strftime\s*\(\s*'%m'\s*,\s*([^)]+)\)/gi, 'MONTH($1)');
-
-  // 4. strftime('%d', col) → DAY(col)
-  q = q.replace(/strftime\s*\(\s*'%d'\s*,\s*([^)]+)\)/gi, 'DAY($1)');
-
-  // 5. strftime('%H:%M', col) → TIME_FORMAT(col, '%H:%i')
-  q = q.replace(/strftime\s*\(\s*'%H:%M'\s*,\s*([^)]+)\)/gi, "TIME_FORMAT($1, '%H:%i')");
-
-  // 6. CAST(strftime(...) AS INTEGER) is already handled by above — but just in case
-  //    CAST(YEAR(col) AS INTEGER) → YEAR(col) [already numeric in MySQL]
-  q = q.replace(/CAST\s*\(\s*(YEAR\([^)]+\))\s*AS\s+INTEGER\s*\)/gi, '$1');
-  q = q.replace(/CAST\s*\(\s*(MONTH\([^)]+\))\s*AS\s+INTEGER\s*\)/gi, '$1');
-
-  // 17b. Simple date('now') subtraction -> DATEDIFF (Must run before rule 7)
-  q = q.replace(/\(\s*([^-\s]+)\s*-\s*date\('now'(?:,\s*'localtime')?\)\s*\)/gi, 'DATEDIFF($1, CURDATE())');
-  q = q.replace(/\(\s*date\('now'(?:,\s*'localtime')?\)\s*-\s*([^)\s]+)\s*\)/gi, 'DATEDIFF(CURDATE(), $1)');
-  q = q.replace(/date\('now'(?:,\s*'localtime')?\)\s*-\s*([a-zA-Z0-9_.]+)/gi, 'DATEDIFF(CURDATE(), $1)');
-  q = q.replace(/([a-zA-Z0-9_.]+)\s*-\s*date\('now'(?:,\s*'localtime')?\)/gi, 'DATEDIFF($1, CURDATE())');
-
-  // 7. date('now') or date('now', 'localtime') → CURDATE()
-  q = q.replace(/date\s*\(\s*'now'\s*,?\s*'?localtime'?\s*\)/gi, 'CURDATE()');
-  q = q.replace(/date\s*\(\s*'now'\s*\)/gi, 'CURDATE()');
-
-  // 8. date(col, 'start of month') → DATE_FORMAT(col, '%Y-%m-01')
-  q = q.replace(/date\s*\(\s*([^,)]+)\s*,\s*'start of month'\s*\)/gi, "DATE_FORMAT($1, '%Y-%m-01')");
-
-  // 9. date(col, 'start of month', '+1 month', '-1 day') → LAST_DAY(col)
-  q = q.replace(/date\s*\(\s*([^,)]+)\s*,\s*'start of month'\s*,\s*'\+1 month'\s*,\s*'-1 day'\s*\)/gi, 'LAST_DAY($1)');
-
-  // 10. date(col, '+N days') → DATE_ADD(col, INTERVAL N DAY)
-  q = q.replace(/date\s*\(\s*([^,)]+)\s*,\s*'\+(\d+)\s*days?'\s*\)/gi, 'DATE_ADD($1, INTERVAL $2 DAY)');
-  q = q.replace(/date\s*\(\s*([^,)]+)\s*,\s*'-(\d+)\s*days?'\s*\)/gi, 'DATE_SUB($1, INTERVAL $2 DAY)');
-
-  // 10b. date('now', 'localtime', '+N days') → DATE_ADD(CURDATE(), INTERVAL N DAY)
-  q = q.replace(/date\s*\(\s*'now'\s*(?:,\s*'localtime')?\s*,\s*'\+(\d+)\s*days?'\s*\)/gi, 'DATE_ADD(CURDATE(), INTERVAL $1 DAY)');
-  q = q.replace(/date\s*\(\s*'now'\s*(?:,\s*'localtime')?\s*,\s*'-(\d+)\s*days?'\s*\)/gi, 'DATE_SUB(CURDATE(), INTERVAL $1 DAY)');
-
-  // 10c. date('now', 'localtime', 'start of month') → DATE_FORMAT(CURDATE(), '%Y-%m-01')
-  q = q.replace(/date\s*\(\s*'now'\s*(?:,\s*'localtime')?\s*,\s*'start of month'\s*\)/gi, "DATE_FORMAT(CURDATE(), '%Y-%m-01')");
-
-  // 10d. date('now', 'localtime', 'start of month', '-N days')
-  q = q.replace(/date\s*\(\s*'now'\s*(?:,\s*'localtime')?\s*,\s*'start of month'\s*,\s*'-(\d+)\s*days?'\s*\)/gi, "DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL $1 DAY)");
-
-  // 11. date(col, '+1 month') → DATE_ADD(col, INTERVAL 1 MONTH)
-  q = q.replace(/date\s*\(\s*([^,)]+)\s*,\s*'\+1 month'\s*\)/gi, 'DATE_ADD($1, INTERVAL 1 MONTH)');
-
-  // 12a. date($N, 'start of month') → DATE_FORMAT(DATE($N), '%Y-%m-01')
-  //      Must run BEFORE the plain date($N) rule below
-  q = q.replace(/\bdate\s*\(\s*(\$\d+)\s*,\s*'start of month'\s*\)/gi, "DATE_FORMAT(DATE($1), '%Y-%m-01')");
-
-  // 12b. date($N) → DATE($N)  [SQLite param-as-date cast — valid MySQL function too]
-  q = q.replace(/\bdate\s*\(\s*(\$\d+)\s*\)/gi, 'DATE($1)');
-
-
-
-
-  // 13. ON CONFLICT DO NOTHING -> MySQL doesn't support this; use INSERT IGNORE
-  if (/ON CONFLICT\s+DO NOTHING/i.test(q)) {
-    q = q.replace(/\s+ON CONFLICT\s+DO NOTHING/gi, '');
-    q = q.replace(/INSERT\s+INTO/i, 'INSERT IGNORE INTO');
-  }
-
-  // 14. ON CONFLICT(col) DO UPDATE SET ... → ON DUPLICATE KEY UPDATE ...
-  //     (handled per-query if needed — complex replacement)
-  q = q.replace(/ON CONFLICT\s*\([^)]+\)\s*DO UPDATE SET/gi, 'ON DUPLICATE KEY UPDATE');
-
-  // 15. AUTOINCREMENT → AUTO_INCREMENT (SQLite vs MySQL spelling)
-  q = q.replace(/\bAUTOINCREMENT\b/gi, 'AUTO_INCREMENT');
-
-  // 16. BEGIN TRANSACTION -> START TRANSACTION
-  q = q.replace(/^BEGIN TRANSACTION/i, 'START TRANSACTION');
-
-  // 16. INTEGER PRIMARY KEY → INT AUTO_INCREMENT PRIMARY KEY (SQLite magic rowid)
-  //     Only for CREATE TABLE context — this is handled in schema_mysql.sql directly
-
-  // 17. CAST(julianday('now') - julianday(v.due_date) AS INTEGER) -> DATEDIFF(CURDATE(), v.due_date)
-  q = q.replace(/CAST\(\s*julianday\('now'\)\s*-\s*julianday\(([^)]+)\)\s*AS\s*INTEGER\s*\)/gi, 'DATEDIFF(CURDATE(), $1)');
-
-    // 15. IS TRUE / IS FALSE -> = 1 / = 0
-    q = q.replace(/IS TRUE/gi, '= 1').replace(/IS FALSE/gi, '= 0');
-
-  // 18. Remove SQLite-only pragma
-  q = q.replace(/PRAGMA\s+\w+\s*=\s*\w+;?/gi, '');
-
-  return q;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Main query() function — same API as before, works with all existing routes
-// ─────────────────────────────────────────────────────────────────────────────
-const query = async (text, params = []) => {
-  if (!pool) {
-    throw new Error('MySQL pool not initialized. Call initPool() first.');
-  }
-  const start = Date.now();
+async function initPool() {
+  if (pool) return true;
+  const poolConfig = getPoolConfig();
   try {
-    // 1. Convert PostgreSQL $1,$2 style params → MySQL ? style
-    let expandedParams = [];
-    let mysqlText = text;
-    if (/\$(\d+)/.test(text)) {
-      mysqlText = text.replace(/\$(\d+)/g, (match, num) => {
-        const pgIndex = parseInt(num) - 1;
-        if (pgIndex >= 0 && pgIndex < params.length) {
-          expandedParams.push(params[pgIndex]);
-        }
-        return '?';
-      });
-    } else {
-      expandedParams = [...params];
-    }
+    pool = mysql.createPool(poolConfig);
 
-    // 2. Adapt SQLite-specific SQL to MySQL syntax
-    mysqlText = adaptSqlForMySQL(mysqlText);
-
-    // 3. Handle RETURNING clause — MySQL doesn't support it
-    //    We strip it and do a SELECT LAST_INSERT_ID() after INSERT
-    const returningRegex = /\s+RETURNING\s+.+/i;
-    const hasReturning = returningRegex.test(mysqlText);
-    if (hasReturning) {
-      mysqlText = mysqlText.replace(returningRegex, '');
-    }
-
-    // 4. Map params: convert booleans, Dates
-    const mappedParams = expandedParams.map(p => {
-      if (typeof p === 'boolean') return p ? 1 : 0;
-      if (p instanceof Date) return p.toISOString().slice(0, 19).replace('T', ' ');
-      if (p === undefined) return null;
-      if (typeof p === 'number') return String(p);
-      return p;
+    pool.on('error', (err) => {
+      logger.error('Unexpected MySQL pool error:', err.message);
     });
 
-    // 5. Execute
-    let executeRows, fields;
-    try {
-      if (/^(START TRANSACTION|COMMIT|ROLLBACK)/i.test(mysqlText)) {
-        [executeRows, fields] = await pool.query(mysqlText);
-      } else {
-        const numQ = (mysqlText.match(/\?/g) || []).length;
-        if (numQ !== mappedParams.length) {
-          logger.warn('SQL params mismatch:', { expected: numQ, got: mappedParams.length, query: mysqlText.slice(0, 100) });
-        }
-        [executeRows, fields] = await pool.execute(mysqlText, mappedParams);
-      }
-    } catch (err) {
-      logger.error('Query execution failed:', { query: mysqlText.slice(0, 100), error: err.message });
-      throw err;
-    }
-    const rows = executeRows;
-
-    const duration = Date.now() - start;
-    if (duration > 1000) {
-      logger.warn('Slow query detected:', { duration, query: mysqlText.slice(0, 100) });
-    }
-
-    // 6. Handle INSERT/UPDATE/DELETE result
-    if (rows && !Array.isArray(rows)) {
-      // It's a ResultSetHeader (INSERT/UPDATE/DELETE)
-      const header = rows;
-      const result = { rows: [], rowCount: header.affectedRows, insertId: header.insertId };
-      if (hasReturning && header.insertId) {
-        // Simulate RETURNING by fetching the inserted row
-        const tableMatch = mysqlText.match(/INSERT\s+(?:IGNORE\s+)?INTO\s+(`?\w+`?)/i);
-        if (tableMatch && tableMatch[1]) {
-          const tableName = tableMatch[1].replace(/`/g, '');
-          const returningMatch = text.match(/RETURNING\s+(.+)$/i);
-          const returnCols = returningMatch
-            ? returningMatch[1].split(',').map(c => `\`${c.trim()}\``).join(', ')
-            : 'id';
-          try {
-            const [fetchRows] = await pool.execute(
-              `SELECT ${returnCols} FROM \`${tableName}\` WHERE id = ?`,
-              [header.insertId]
-            );
-            result.rows = fetchRows.length > 0 ? fetchRows : [{ id: header.insertId }];
-          } catch (e) {
-            logger.warn('RETURNING simulation fetch failed:', { table: tableName, insertId: header.insertId, error: e.message });
-            result.rows = [{ id: header.insertId }];
-          }
-        } else {
-          result.rows = [{ id: header.insertId }];
-        }
-      }
-      return result;
-    }
-
-    // SELECT result
-    return { rows: Array.isArray(rows) ? rows : [], rowCount: Array.isArray(rows) ? rows.length : 0 };
-
-  } catch (error) {
-    logger.error('Database query error:', error.message, '\nQuery:', text.slice(0, 200));
-    throw error;
+    const conn = await pool.getConnection();
+    logger.info(`MySQL connected: ${poolConfig.host}:${poolConfig.port}/${poolConfig.database}`);
+    conn.release();
+    return true;
+  } catch (err) {
+    logger.error('MySQL connection failed:', err.message);
+    throw err;
   }
-};
+}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Initialize DB: create schema if needed, run migrations
-// ─────────────────────────────────────────────────────────────────────────────
+function getActivePool() {
+  const tenantCtx = getTenantContext();
+  if (tenantCtx && tenantCtx.pool) {
+    return tenantCtx.pool;
+  }
+  if (isMultiTenantEnabled()) {
+    throw new Error('Tenant database context is required in multi-tenant mode');
+  }
+  if (!pool) {
+    throw new Error('MySQL pool not initialized. Call initDB() first.');
+  }
+  return pool;
+}
+
+async function query(sql, params = []) {
+  return executeOn(getActivePool(), sql, params);
+}
+
+// Runs callback against one pinned MySQL connection with automatic commit/rollback/release.
+async function withTransaction(fn) {
+  const activePool = getActivePool();
+  const txId = crypto.randomBytes(6).toString('hex');
+  const conn = await activePool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const tx = {
+      id: txId,
+      connection: conn,
+      query: (sql, params = []) => executeOn(conn, sql, params),
+    };
+    const result = await fn(tx);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch (rollbackErr) {
+      logger.error(`Transaction ${txId} rollback failed:`, rollbackErr.message);
+    }
+    logger.error(`Transaction ${txId} rolled back:`, err.message);
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
 async function initDB() {
-  // Idempotent — if pool already up, no need to re-run schema/migrations
   const alreadyInitialized = !!pool;
   await initPool();
   if (alreadyInitialized) return;
 
-  // Check if tables exist; if not, run schema
+  const poolConfig = getPoolConfig();
   try {
-    const [rows] = await pool.execute(
-      "SELECT COUNT(*) as cnt FROM information_schema.tables WHERE table_schema = ? AND table_name = 'users'",
+    const [rows] = await pool.query(
+      "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = ? AND table_name = 'users'",
       [poolConfig.database]
     );
-    const tablesExist = rows[0].cnt > 0;
+    const tablesExist = Number(rows[0]?.cnt || 0) > 0;
 
     if (!tablesExist) {
-      logger.info('🆕 MySQL database is empty. Initializing schema...');
+      logger.info('MySQL database is empty. Initializing schema...');
       const schemaPath = path.join(__dirname, 'schema.sql');
-      if (fs.existsSync(schemaPath)) {
-        const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-
-        // Use a dedicated connection with multipleStatements to execute the whole schema at once
-        const schemaConn = await require('mysql2/promise').createConnection({
-          ...poolConfig,
-          multipleStatements: true,
-        });
-        try {
-          await schemaConn.query(schemaSql);
-          logger.info('✅ MySQL schema initialized successfully.');
-        } catch (schemaErr) {
-          logger.error('❌ Schema init error:', schemaErr.message.slice(0, 200));
-          // Log the statement that failed for debugging
-          logger.error('   Failing near:', schemaErr.sqlMessage || schemaErr.message);
-          throw schemaErr;
-        } finally {
-          await schemaConn.end();
-        }
-      } else {
-        logger.error('❌ schema_mysql.sql not found at', schemaPath);
+      if (!fs.existsSync(schemaPath)) {
+        throw new Error(`schema.sql not found at ${schemaPath}`);
+      }
+      const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+      const schemaConn = await mysql.createConnection({
+        ...poolConfig,
+        multipleStatements: true,
+      });
+      try {
+        await schemaConn.query(schemaSql);
+        logger.info('MySQL schema initialized successfully.');
+      } finally {
+        await schemaConn.end();
       }
     } else {
-      logger.info('✅ MySQL database schema already exists.');
+      logger.info('MySQL database schema already exists.');
     }
 
-    // Run pending migrations
     await runMigrations(pool, query);
   } catch (err) {
     logger.error('DB init error:', err.message);
@@ -328,29 +177,19 @@ async function initDB() {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mock `db` object for any legacy code that used better-sqlite3 db directly
-// ─────────────────────────────────────────────────────────────────────────────
-const db = {
-  prepare: () => { throw new Error('Direct db.prepare() not supported in MySQL mode. Use query() instead.'); },
-  exec:    () => { throw new Error('Direct db.exec() not supported in MySQL mode. Use query() instead.'); },
-  _pool:   () => pool,  // Escape hatch for migration tools
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Exports — same surface as before
-// pool is exported as a getter so consumers always get the live instance
-// (pool is null at module load time; initDB() sets it asynchronously)
-// ─────────────────────────────────────────────────────────────────────────────
 const moduleExports = {
   query,
-  db,
+  withTransaction,
   initDB,
-  adaptSqlForMySQL,
+  getPoolConfig,
+  getActivePool,
 };
 
 Object.defineProperty(moduleExports, 'pool', {
-  get() { return pool; },
+  get() {
+    const tenantCtx = getTenantContext();
+    return (tenantCtx && tenantCtx.pool) ? tenantCtx.pool : pool;
+  },
   enumerable: true,
 });
 

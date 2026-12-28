@@ -3,11 +3,11 @@ import { HashRouter as Router, Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import Layout from './components/layout/Layout';
 import './services/errorInterceptor'; // Import to initialize
-import LicenseActivation from './pages/LicenseActivation';
 import Setup from './pages/Setup';
 
 // Pages
 import Login from './pages/Login';
+import Signup from './pages/Signup';
 import ForgotPassword from './pages/ForgotPassword';
 import ResetPassword from './pages/ResetPassword';
 import Dashboard from './pages/Dashboard';
@@ -40,40 +40,14 @@ import SketchbookOfUsPreview from './pages/SketchbookOfUsPreview';
 import { getApiBaseUrl } from './utils/apiUrl';
 
 function App() {
-  const [licenseStatus, setLicenseStatus] = useState('checking'); // 'checking' | 'unlicensed' | 'licensed'
-  const [setupStatus, setSetupStatus] = useState('checking'); // 'checking' | 'needs-setup' | 'complete'
-
-  useEffect(() => {
-    checkLicense();
-  }, []);
-
-  const checkLicense = async () => {
-    try {
-      const baseUrl = getApiBaseUrl();
-      const response = await fetch(`${baseUrl}/license/status`);
-      const data = await response.json();
-      
-      if (data.success && data.licensed) {
-        setLicenseStatus('licensed');
-        // After license is confirmed, check setup status
-        checkSetupStatus();
-      } else {
-        setLicenseStatus('unlicensed');
-      }
-    } catch (err) {
-      // If server isn't ready yet, retry after a short delay
-      setTimeout(() => {
-        checkLicense();
-      }, 1500);
-    }
-  };
+  const [setupStatus, setSetupStatus] = useState('checking'); // 'checking' | 'needs-setup' | 'complete' | 'error'
 
   const checkSetupStatus = async () => {
     try {
       const baseUrl = getApiBaseUrl();
       const response = await fetch(`${baseUrl}/auth/setup-status`);
       const data = await response.json();
-      
+
       if (data.success && data.setupComplete) {
         setSetupStatus('complete');
       } else if (data.success && !data.setupComplete) {
@@ -87,29 +61,23 @@ function App() {
     }
   };
 
-  // Show a loading spinner while checking license
-  if (licenseStatus === 'checking') {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-slate-900 to-slate-800 flex items-center justify-center">
-        <div className="text-center">
-          <div className="w-12 h-12 border-4 border-teal-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-          <p className="text-slate-400 text-sm">Verifying license...</p>
-        </div>
-      </div>
-    );
-  }
-
-  // Show license activation screen if not licensed
-  if (licenseStatus === 'unlicensed') {
-    return (
-      <LicenseActivation
-        onActivated={() => {
-          setLicenseStatus('licensed');
-          checkSetupStatus();
-        }}
-      />
-    );
-  }
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch(`${getApiBaseUrl()}/auth/setup-status`);
+        const data = await response.json();
+        if (cancelled) return;
+        if (data.success && data.setupComplete) setSetupStatus('complete');
+        else if (data.success && !data.setupComplete) setSetupStatus('needs-setup');
+        else setSetupStatus('error');
+      } catch (err) {
+        console.warn('Setup status check failed:', err.message);
+        if (!cancelled) setSetupStatus('error');
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   // Show loading spinner while checking setup status
   if (setupStatus === 'checking') {
@@ -154,17 +122,18 @@ function App() {
     return <Setup onSetupComplete={() => setSetupStatus('complete')} />;
   }
 
-  // Licensed & setup complete — show the full app
+  // Setup complete — show the full app
   return (
     <Router>
       <AuthProvider>
         <Routes>
           <Route path="/login" element={<Login />} />
+          <Route path="/signup" element={<Signup />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password/:token" element={<ResetPassword />} />
-          <Route path="/developer" element={<DeveloperConsole />} />
           <Route path="/sketchbook" element={<SketchbookOfUsPreview />} />
           <Route element={<Layout />}>
+            <Route path="/developer" element={<DeveloperConsole />} />
             <Route path="/" element={<Dashboard />} />
             <Route path="/clients" element={<Clients />} />
             <Route path="/employees" element={<Employees />} />

@@ -4,6 +4,7 @@ const router = express.Router();
 const { query } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { logError } = require('../utils/errorLogger');
+const { validateIdParam } = require('../middleware/validators');
 
 router.use(authMiddleware);
 router.use(requirePermission('manage_expenses'));
@@ -39,11 +40,12 @@ router.post('/', async (req, res) => {
 
     const result = await query(
       `INSERT INTO recurring_expenses (title, category, amount, vendor_id, payment_method, frequency, next_run_date, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [title, category, amount, vendor_id || null, payment_method || 'bank_transfer', frequency, next_run_date, req.user.userId]
     );
-    
-    res.status(201).json({ success: true, data: result.rows[0], message: 'Recurring expense created' });
+    const created = await query('SELECT * FROM recurring_expenses WHERE id = ?', [result.insertId]);
+
+    res.status(201).json({ success: true, data: created.rows[0], message: 'Recurring expense created' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'recurring_expenses' });
     logger.error('Create recurring expense error:', error);
@@ -52,13 +54,13 @@ router.post('/', async (req, res) => {
 });
 
 // PUT /api/recurring-expenses/:id/toggle
-router.put('/:id/toggle', async (req, res) => {
+router.put('/:id/toggle', validateIdParam('id'), async (req, res) => {
   try {
-    const check = await query('SELECT is_active FROM recurring_expenses WHERE id = $1', [req.params.id]);
+    const check = await query('SELECT is_active FROM recurring_expenses WHERE id = ?', [req.params.id]);
     if (check.rows.length === 0) return res.status(404).json({ success: false, message: 'Not found' });
     
     const newStatus = check.rows[0].is_active ? 0 : 1;
-    await query('UPDATE recurring_expenses SET is_active = $1 WHERE id = $2', [newStatus, req.params.id]);
+    await query('UPDATE recurring_expenses SET is_active = ? WHERE id = ?', [newStatus, req.params.id]);
     
     res.json({ success: true, message: `Recurring expense ${newStatus ? 'activated' : 'paused'}` });
   } catch (error) {
@@ -68,9 +70,12 @@ router.put('/:id/toggle', async (req, res) => {
 });
 
 // DELETE /api/recurring-expenses/:id
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', validateIdParam('id'), async (req, res) => {
   try {
-    await query('DELETE FROM recurring_expenses WHERE id = $1', [req.params.id]);
+    const result = await query('DELETE FROM recurring_expenses WHERE id = ?', [req.params.id]);
+    if (result.rowCount === 0) {
+      return res.status(404).json({ success: false, message: 'Recurring expense not found' });
+    }
     res.json({ success: true, message: 'Deleted successfully' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'recurring_expenses' });

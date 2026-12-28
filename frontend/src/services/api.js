@@ -1,8 +1,11 @@
 import axios from 'axios';
 import { errorInterceptor } from './errorInterceptor';
 import { getApiBaseUrl } from '../utils/apiUrl';
+import { getCsrfToken } from '../utils/csrf';
 
 const getBaseURL = getApiBaseUrl;
+
+const SAFE_METHODS = new Set(['get', 'head', 'options']);
 
 const api = axios.create({
   baseURL: getBaseURL(),
@@ -15,11 +18,18 @@ const api = axios.create({
 api.interceptors.request.use((config) => {
   config.baseURL = getBaseURL();
 
-  const token = localStorage.getItem('token');
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
+  const method = (config.method || 'get').toLowerCase();
+  if (!SAFE_METHODS.has(method)) {
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      config.headers['X-CSRF-Token'] = csrfToken;
+    }
   }
-  
+
+  if (config.data instanceof FormData) {
+    delete config.headers['Content-Type'];
+  }
+
   // Prevent double slashes when combining baseURL and url
   if (config.url && config.url.startsWith('/')) {
     config.url = config.url.substring(1);
@@ -31,12 +41,12 @@ api.interceptors.request.use((config) => {
 let isRefreshing = false;
 let failedQueue = [];
 
-const processQueue = (error, token = null) => {
-  failedQueue.forEach(prom => {
+const processQueue = (error) => {
+  failedQueue.forEach((prom) => {
     if (error) {
       prom.reject(error);
     } else {
-      prom.resolve(token);
+      prom.resolve();
     }
   });
   failedQueue = [];
@@ -46,52 +56,40 @@ api.interceptors.response.use(
   (response) => response.data,
   async (error) => {
     const originalRequest = error.config;
-    const isAuthEndpoint = originalRequest.url?.includes('auth/login') || originalRequest.url?.includes('auth/refresh');
+    const isAuthEndpoint =
+      originalRequest.url?.includes('auth/login') || originalRequest.url?.includes('auth/refresh');
 
     if (error.response?.status === 401 && !originalRequest._retry && !isAuthEndpoint) {
       if (isRefreshing) {
-        return new Promise(function(resolve, reject) {
+        return new Promise((resolve, reject) => {
           failedQueue.push({ resolve, reject });
-        }).then(token => {
-          originalRequest.headers['Authorization'] = 'Bearer ' + token;
-          return api(originalRequest);
-        }).catch(err => {
-          return Promise.reject(err);
-        });
+        })
+          .then(() => api(originalRequest))
+          .catch((err) => Promise.reject(err));
       }
 
       originalRequest._retry = true;
       isRefreshing = true;
 
       try {
-        const storedRefreshToken = localStorage.getItem('refreshToken');
+        // Access and refresh tokens stay strictly in HttpOnly cookies.
+        const csrfToken = getCsrfToken();
         const { data } = await axios.post(
           `${getBaseURL()}/auth/refresh`,
-          { refreshToken: storedRefreshToken },
+          {},
           {
             withCredentials: true,
-            headers: {
-              'x-refresh-token': storedRefreshToken || ''
-            }
+            headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
           }
         );
-        
-        if (data.success && data.token) {
-          localStorage.setItem('token', data.token);
-          if (data.refreshToken) {
-            localStorage.setItem('refreshToken', data.refreshToken);
-          }
-          api.defaults.headers.common['Authorization'] = 'Bearer ' + data.token;
-          originalRequest.headers['Authorization'] = 'Bearer ' + data.token;
-          processQueue(null, data.token);
+
+        if (data?.success) {
+          processQueue(null);
           return api(originalRequest);
-        } else {
-          throw new Error('Refresh failed');
         }
+        throw new Error('Refresh failed');
       } catch (err) {
-        processQueue(err, null);
-        localStorage.removeItem('token');
-        localStorage.removeItem('refreshToken');
+        processQueue(err);
         localStorage.removeItem('user');
         window.dispatchEvent(new Event('auth-error'));
         return Promise.reject(err?.response?.data || err);
@@ -99,8 +97,6 @@ api.interceptors.response.use(
         isRefreshing = false;
       }
     } else if (error.response?.status === 401) {
-      localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
       window.dispatchEvent(new Event('auth-error'));
     }
@@ -116,14 +112,17 @@ api.interceptors.response.use(
         additional_data: {
           status_code: error.response?.status,
           status_text: error.response?.statusText,
-          response_data: error.response?.data
-        }
+          response_data: error.response?.data,
+        },
       });
     }
 
-    const errorMessage = error.response?.data?.message || 
+    const errorMessage =
+      error.response?.data?.message ||
       error.response?.data?.error ||
-      (error.message === 'Network Error' ? 'Cannot connect to backend server. Please check your network setup.' : error.message) || 
+      (error.message === 'Network Error'
+        ? 'Cannot connect to backend server. Please check your network setup.'
+        : error.message) ||
       'An unexpected error occurred';
 
     const rejectedError = error.response?.data || { message: errorMessage };

@@ -15,7 +15,7 @@
  */
 
 const Decimal = require('decimal.js');
-const { query } = require('../../database/connection');
+const { query, withTransaction } = require('../../database/connection');
 const logger = require('../../utils/logger');
 
 class PFCalculator {
@@ -23,14 +23,12 @@ class PFCalculator {
   static PF_RATE_EMPLOYEE = 12;        // 12% of basic
   static PF_RATE_EMPLOYER_PF = 3.67;   // 3.67% to PF account
   static PF_RATE_EMPLOYER_EPS = 8.33;  // 8.33% to EPS
-  static PF_BASIC_CAP = 15000;         // Statutory cap
+  static PF_BASIC_CAP = Number(process.env.PF_BASIC_CAP) || 15000;         // Statutory cap
   static ADMIN_CHARGE_RATE = 0.50;     // Admin charges
   static DEFAULT_INTEREST_RATE = 8.25; // FY 2024-25
-  static GRATUITY_CAP = 2000000;       // ₹20 lakhs
+  static GRATUITY_CAP = Number(process.env.GRATUITY_CAP) || 2000000;       // ₹20 lakhs
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // PF Contribution Calculation (pure, no DB)
-  // ═══════════════════════════════════════════════════════════════════════════
   /**
    * Calculate monthly PF contributions.
    * @param {number} basicSalary - Monthly basic salary
@@ -70,9 +68,7 @@ class PFCalculator {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // PF Account CRUD
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getAccount(employeeId) {
     const result = await query(
@@ -81,19 +77,22 @@ class PFCalculator {
        FROM pf_accounts pa
        JOIN employees e ON pa.employee_id = e.id
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE pa.employee_id = $1`,
+       WHERE pa.employee_id = ?`,
       [employeeId]
     );
     return result.rows[0] || null;
   }
 
   async createAccount(employeeId, data = {}) {
+    const emp = await query('SELECT id FROM employees WHERE id = ?', [employeeId]);
+    if (!emp.rows.length) throw new Error('Employee not found');
+
     const existing = await this.getAccount(employeeId);
     if (existing) throw new Error('PF account already exists for this employee');
 
     await query(
       `INSERT INTO pf_accounts (employee_id, uan_number, pf_number, date_of_enrollment)
-       VALUES ($1, $2, $3, $4)`,
+       VALUES (?, ?, ?, ?)`,
       [employeeId, data.uan_number || null, data.pf_number || null,
        data.date_of_enrollment || new Date().toISOString().split('T')[0]]
     );
@@ -103,19 +102,17 @@ class PFCalculator {
   async updateAccount(employeeId, data) {
     const fields = [];
     const params = [];
-    let pc = 1;
     for (const key of ['uan_number', 'pf_number', 'interest_rate']) {
       if (data[key] !== undefined) {
-        fields.push(`${key} = $${pc}`);
+        fields.push(`${key} = ?`);
         params.push(data[key]);
-        pc++;
       }
     }
     if (fields.length === 0) return this.getAccount(employeeId);
     fields.push('updated_at = CURRENT_TIMESTAMP');
     params.push(employeeId);
     await query(
-      `UPDATE pf_accounts SET ${fields.join(', ')} WHERE employee_id = $${pc}`,
+      `UPDATE pf_accounts SET ${fields.join(', ')} WHERE employee_id = ?`,
       params
     );
     return this.getAccount(employeeId);
@@ -131,14 +128,14 @@ class PFCalculator {
        FROM pf_accounts pa
        JOIN employees e ON pa.employee_id = e.id
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE pa.is_active = $1
+       WHERE pa.is_active = ?
        ORDER BY e.full_name
-       LIMIT $2 OFFSET $3`,
+       LIMIT ? OFFSET ?`,
       [is_active, parseInt(limit), offset]
     );
 
     const countResult = await query(
-      `SELECT COUNT(*) as count FROM pf_accounts WHERE is_active = $1`, [is_active]
+      `SELECT COUNT(*) as count FROM pf_accounts WHERE is_active = ?`, [is_active]
     );
 
     return {
@@ -151,9 +148,7 @@ class PFCalculator {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Monthly PF Processing
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Process monthly PF contribution for a single employee.
@@ -164,7 +159,7 @@ class PFCalculator {
 
     // Check duplicate
     const existing = await query(
-      `SELECT id FROM pf_transactions WHERE employee_id = $1 AND payroll_month = $2 AND transaction_type = 'contribution'`,
+      `SELECT id FROM pf_transactions WHERE employee_id = ? AND payroll_month = ? AND transaction_type = 'contribution'`,
       [employeeId, payrollMonth]
     );
     if (existing.rows.length > 0) {
@@ -173,35 +168,44 @@ class PFCalculator {
 
     const contrib = this.calculateContribution(basicSalary);
     const totalDeposit = contrib.employee_contribution + contrib.employer_pf_contribution + contrib.employer_eps_contribution;
-    const newBalance = parseFloat((account.total_balance + totalDeposit).toFixed(2));
 
-    // Insert transaction
-    await query(
-      `INSERT INTO pf_transactions 
-        (pf_account_id, employee_id, payroll_month, transaction_type,
-         basic_salary, employee_contribution, employer_pf_contribution,
-         employer_eps_contribution, admin_charges, total_amount, running_balance, salary_slip_id)
-       VALUES ($1, $2, $3, 'contribution', $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [
-        account.id, employeeId, payrollMonth,
-        contrib.basic_salary, contrib.employee_contribution,
-        contrib.employer_pf_contribution, contrib.employer_eps_contribution,
-        contrib.admin_charges, totalDeposit, newBalance, salarySlipId,
-      ]
-    );
+    const newBalance = await withTransaction(async (tx) => {
+      await tx.query(
+        `UPDATE pf_accounts SET
+           employee_balance = employee_balance + ?,
+           employer_balance = employer_balance + ?,
+           eps_balance = eps_balance + ?,
+           total_balance = total_balance + ?,
+           updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [contrib.employee_contribution, contrib.employer_pf_contribution,
+         contrib.employer_eps_contribution, totalDeposit, account.id]
+      );
+      const balRes = await tx.query('SELECT total_balance FROM pf_accounts WHERE id = ? FOR UPDATE', [account.id]);
+      const updatedBalance = parseFloat(balRes.rows[0]?.total_balance || 0);
 
-    // Update account balances
-    await query(
-      `UPDATE pf_accounts SET 
-         employee_balance = employee_balance + $1,
-         employer_balance = employer_balance + $2,
-         eps_balance = eps_balance + $3,
-         total_balance = $4,
-         updated_at = CURRENT_TIMESTAMP
-       WHERE id = $5`,
-      [contrib.employee_contribution, contrib.employer_pf_contribution,
-       contrib.employer_eps_contribution, newBalance, account.id]
-    );
+      try {
+        await tx.query(
+          `INSERT INTO pf_transactions
+            (pf_account_id, employee_id, payroll_month, transaction_type,
+             basic_salary, employee_contribution, employer_pf_contribution,
+             employer_eps_contribution, admin_charges, total_amount, running_balance, salary_slip_id)
+           VALUES (?, ?, ?, 'contribution', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            account.id, employeeId, payrollMonth,
+            contrib.basic_salary, contrib.employee_contribution,
+            contrib.employer_pf_contribution, contrib.employer_eps_contribution,
+            contrib.admin_charges, totalDeposit, updatedBalance, salarySlipId,
+          ]
+        );
+      } catch (err) {
+        if (err.errno === 1452 || err.code === 'ER_NO_REFERENCED_ROW_2') {
+          throw new Error('Employee record missing');
+        }
+        throw err;
+      }
+      return updatedBalance;
+    });
 
     return { contribution: contrib, new_balance: newBalance };
   }
@@ -224,7 +228,7 @@ class PFCalculator {
     for (const emp of employees.rows) {
       try {
         const existing = await query(
-          `SELECT id FROM pf_transactions WHERE employee_id = $1 AND payroll_month = $2 AND transaction_type = 'contribution'`,
+          `SELECT id FROM pf_transactions WHERE employee_id = ? AND payroll_month = ? AND transaction_type = 'contribution'`,
           [emp.id, payrollMonth]
         );
         if (existing.rows.length > 0) { skipped++; continue; }
@@ -241,9 +245,7 @@ class PFCalculator {
     return { processed, skipped, errors, total: employees.rows.length, details: results };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Transaction History
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getTransactions(employeeId, filters = {}) {
     const { page = 1, limit = 24 } = filters;
@@ -251,14 +253,14 @@ class PFCalculator {
 
     const result = await query(
       `SELECT * FROM pf_transactions 
-       WHERE employee_id = $1 
+       WHERE employee_id = ? 
        ORDER BY payroll_month DESC, created_at DESC
-       LIMIT $2 OFFSET $3`,
+       LIMIT ? OFFSET ?`,
       [employeeId, parseInt(limit), offset]
     );
 
     const countResult = await query(
-      `SELECT COUNT(*) as count FROM pf_transactions WHERE employee_id = $1`,
+      `SELECT COUNT(*) as count FROM pf_transactions WHERE employee_id = ?`,
       [employeeId]
     );
 
@@ -272,9 +274,7 @@ class PFCalculator {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Interest Calculation (annual)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async calculateInterest(employeeId, financialYear) {
     const account = await this.getAccount(employeeId);
@@ -293,9 +293,7 @@ class PFCalculator {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // PF Loans
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async createLoan(employeeId, data) {
     const account = await this.getAccount(employeeId);
@@ -310,7 +308,7 @@ class PFCalculator {
     await query(
       `INSERT INTO pf_loans (pf_account_id, employee_id, loan_amount, outstanding_balance,
        monthly_repayment, interest_rate, purpose, status, start_month)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
       [account.id, employeeId, data.loan_amount, data.loan_amount,
        data.monthly_repayment, data.interest_rate || 1,
        data.purpose || 'other', data.start_month]
@@ -321,25 +319,23 @@ class PFCalculator {
 
   async approveLoan(loanId, userId) {
     await query(
-      `UPDATE pf_loans SET status = 'active', approved_by = $1, approved_at = CURRENT_TIMESTAMP,
-       updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND status = 'pending'`,
+      `UPDATE pf_loans SET status = 'active', approved_by = ?, approved_at = CURRENT_TIMESTAMP,
+       updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'`,
       [userId, loanId]
     );
-    const result = await query(`SELECT * FROM pf_loans WHERE id = $1`, [loanId]);
+    const result = await query(`SELECT * FROM pf_loans WHERE id = ?`, [loanId]);
     return result.rows[0];
   }
 
   async getLoans(employeeId) {
     const result = await query(
-      `SELECT * FROM pf_loans WHERE employee_id = $1 ORDER BY created_at DESC`,
+      `SELECT * FROM pf_loans WHERE employee_id = ? ORDER BY created_at DESC`,
       [employeeId]
     );
     return result.rows;
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Private
-  // ═══════════════════════════════════════════════════════════════════════════
 
   _toFloat(decimal) {
     return parseFloat(new Decimal(decimal || 0).toDecimalPlaces(2).toString());

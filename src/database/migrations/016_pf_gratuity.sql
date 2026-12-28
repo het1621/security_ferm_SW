@@ -7,7 +7,7 @@
 -- 1. PF Accounts (one per employee)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS pf_accounts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL UNIQUE,
   uan_number VARCHAR(20),
   pf_number VARCHAR(30),
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS pf_accounts (
 -- 2. PF Transactions (monthly contributions + withdrawals)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS pf_transactions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   pf_account_id INTEGER NOT NULL,
   employee_id INTEGER NOT NULL,
   payroll_month VARCHAR(7) NOT NULL,
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS pf_transactions (
 -- 3. PF Loans (advances against PF balance)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS pf_loans (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   pf_account_id INTEGER NOT NULL,
   employee_id INTEGER NOT NULL,
   
@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS pf_loans (
 -- 4. Gratuity Accruals (monthly provisioning)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS gratuity_accruals (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL,
   accrual_month VARCHAR(7) NOT NULL,
   
@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS gratuity_accruals (
 -- 5. Gratuity Payouts (when employee leaves after 5+ years)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS gratuity_payouts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL,
   
   last_drawn_basic DECIMAL(10,2) NOT NULL,
@@ -157,10 +157,10 @@ CREATE TABLE IF NOT EXISTS gratuity_payouts (
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 6. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_pf_txn_account ON pf_transactions(pf_account_id, payroll_month);
-CREATE INDEX IF NOT EXISTS idx_pf_txn_emp ON pf_transactions(employee_id, payroll_month);
-CREATE INDEX IF NOT EXISTS idx_gratuity_accrual_emp ON gratuity_accruals(employee_id, accrual_month);
-CREATE INDEX IF NOT EXISTS idx_pf_loans_emp ON pf_loans(employee_id, status);
+CREATE INDEX idx_pf_txn_account ON pf_transactions(pf_account_id, payroll_month);
+CREATE INDEX idx_pf_txn_emp ON pf_transactions(employee_id, payroll_month);
+CREATE INDEX idx_gratuity_accrual_emp ON gratuity_accruals(employee_id, accrual_month);
+CREATE INDEX idx_pf_loans_emp ON pf_loans(employee_id, status);
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 7. Add UAN and PF number fields to employees table

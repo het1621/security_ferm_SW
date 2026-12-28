@@ -68,20 +68,20 @@ async function logError({
     const final_endpoint = endpoint || req?.originalUrl || req?.url || null;
     const final_method = method || req?.method || 'UNKNOWN';
 
-    // Build error message
+    // Build error message and stack trace with secrets redacted
     const error_type = category;
-    const error_message = error?.message || (typeof error === 'string' ? error : 'Unknown error');
-    const stack_trace = error?.stack || null;
+    const error_message = redactSensitiveString(error?.message || (typeof error === 'string' ? error : 'Unknown error'));
+    const stack_trace = error?.stack ? redactSensitiveString(error.stack) : null;
 
     // Build additional context
     const additional_data = {
       feature: feature || null,
       severity: severity,
-      params: req?.params || null,
-      query_params: req?.query || null,
-      body: req?.body ? sanitizeBody(req.body) : null,
+      params: req?.params ? sanitizeObject(req.params) : null,
+      query_params: req?.query ? sanitizeObject(req.query) : null,
+      body: req?.body ? sanitizeObject(req.body) : null,
       error_type: error?.name || 'Error',
-      ...extra
+      ...sanitizeObject(extra)
     };
 
     // Insert into database
@@ -100,7 +100,7 @@ async function logError({
         is_resolved,
         resolved_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, NULL)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
     `;
 
     await query(sql, [
@@ -140,17 +140,33 @@ async function logError({
   }
 }
 
-function sanitizeBody(body) {
-  // Remove sensitive data from logs
-  const sanitized = { ...body };
-  const sensitiveFields = ['password', 'pin', 'token', 'secret', 'aadhar', 'pan', 'bankAccount'];
-  
-  sensitiveFields.forEach(field => {
-    if (sanitized[field]) {
-      sanitized[field] = '***REDACTED***';
+const SENSITIVE_KEY_RE = /(password|passcode|pin|token|secret|authorization|cookie|aadhar|aadhaar|pan|bank_?account|ifsc|smtp|api_?key)/i;
+const BEARER_RE = /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
+const JWT_RE = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+
+function redactSensitiveString(value) {
+  if (typeof value !== 'string') return value;
+  return value
+    .replace(BEARER_RE, 'Bearer ***REDACTED***')
+    .replace(JWT_RE, '***JWT_REDACTED***');
+}
+
+function sanitizeObject(input, depth = 0) {
+  if (input === null || input === undefined) return input;
+  if (depth > 4) return '[TRUNCATED]';
+  if (typeof input === 'string') return redactSensitiveString(input);
+  if (typeof input !== 'object') return input;
+  if (Array.isArray(input)) {
+    return input.slice(0, 50).map((item) => sanitizeObject(item, depth + 1));
+  }
+  const sanitized = {};
+  for (const [key, val] of Object.entries(input)) {
+    if (SENSITIVE_KEY_RE.test(key)) {
+      sanitized[key] = '***REDACTED***';
+    } else {
+      sanitized[key] = sanitizeObject(val, depth + 1);
     }
-  });
-  
+  }
   return sanitized;
 }
 
@@ -166,6 +182,8 @@ async function notifyAdminOfCriticalError(errorInfo) {
 
 module.exports = {
   logError,
+  redactSensitiveString,
+  sanitizeObject,
   ERROR_SEVERITY,
   ERROR_CATEGORY
 };

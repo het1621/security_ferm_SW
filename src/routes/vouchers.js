@@ -1,15 +1,14 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const { query } = require('../database/connection');
+const { getActivePool, query } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const Joi = require('joi');
 const { logError } = require('../utils/errorLogger');
 
 router.use(authMiddleware);
-router.use(requirePermission('manage_vouchers'));
 
-// ─── Voucher Type Prefixes ──────────────────────────────────────────────────
+// Voucher Type Prefixes
 const VOUCHER_PREFIXES = {
   cash_payment: 'CP',
   cash_receipt: 'CR',
@@ -35,7 +34,7 @@ const VOUCHER_TYPE_LABELS = {
   credit_note: 'Credit Note'
 };
 
-// ─── Validation ─────────────────────────────────────────────────────────────
+// Validation
 const voucherSchema = Joi.object({
   voucher_type: Joi.string().valid(
     'cash_payment', 'cash_receipt', 'bank_payment', 'bank_receipt',
@@ -59,7 +58,7 @@ const voucherSchema = Joi.object({
   category: Joi.string().max(100).allow('', null).optional()
 });
 
-// ─── Helper: Get Indian Financial Year string ───────────────────────────────
+// Helper: Get Indian Financial Year string
 function getFinancialYear(dateStr) {
   const d = new Date(dateStr);
   const month = d.getMonth(); // 0-indexed
@@ -70,81 +69,73 @@ function getFinancialYear(dateStr) {
   return `${year - 1}-${String(year).slice(2)}`;
 }
 
-// ─── Helper: Generate next voucher number ───────────────────────────────────
-async function getNextVoucherNumber(voucherType, voucherDate) {
+// Helper: Generate next voucher number
+async function getNextVoucherNumber(conn, voucherType, voucherDate) {
   const fy = getFinancialYear(voucherDate);
   const prefix = VOUCHER_PREFIXES[voucherType];
 
-  // Upsert the counter
-  await query(`
+  await conn.query(`
     INSERT INTO voucher_counters (voucher_type, financial_year, last_number)
-    VALUES ($1, $2, 0)
-    ON CONFLICT DO NOTHING
+    VALUES (?, ?, 0)
+    ON DUPLICATE KEY UPDATE last_number = last_number
   `, [voucherType, fy]);
 
-  // Increment
-  await query(`
+  await conn.query(`
     UPDATE voucher_counters
     SET last_number = last_number + 1
-    WHERE voucher_type = $1 AND financial_year = $2
+    WHERE voucher_type = ? AND financial_year = ?
   `, [voucherType, fy]);
 
-  // Return
-  const result = await query(`
+  const [result] = await conn.query(`
     SELECT last_number
     FROM voucher_counters
-    WHERE voucher_type = $1 AND financial_year = $2
+    WHERE voucher_type = ? AND financial_year = ?
   `, [voucherType, fy]);
 
-  const num = result.rows[0].last_number;
+  const num = result[0].last_number;
   return `${prefix}/${fy}/${String(num).padStart(4, '0')}`;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/vouchers — List vouchers with filters
-// ─────────────────────────────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('view_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { voucher_type, status, from_date, to_date, party_type, party_id, search, limit = 100, offset = 0 } = req.query;
+
+    if (from_date && to_date && new Date(from_date) > new Date(to_date)) {
+      return res.status(400).json({ success: false, message: 'from_date must be <= to_date' });
+    }
 
     let conditions = [];
     let params = [];
     let pc = 1;
 
     if (voucher_type) {
-      conditions.push(`v.voucher_type = $${pc}`);
+      conditions.push('v.voucher_type = ?');
       params.push(voucher_type);
-      pc++;
     }
     if (status) {
-      conditions.push(`v.status = $${pc}`);
+      conditions.push('v.status = ?');
       params.push(status);
-      pc++;
     }
     if (from_date) {
-      conditions.push(`v.voucher_date >= $${pc}`);
+      conditions.push('v.voucher_date >= ?');
       params.push(from_date);
-      pc++;
     }
     if (to_date) {
-      conditions.push(`v.voucher_date <= $${pc}`);
+      conditions.push('v.voucher_date <= ?');
       params.push(to_date);
-      pc++;
     }
     if (party_type) {
-      conditions.push(`v.party_type = $${pc}`);
+      conditions.push('v.party_type = ?');
       params.push(party_type);
-      pc++;
     }
     if (party_id) {
-      conditions.push(`v.party_id = $${pc}`);
+      conditions.push('v.party_id = ?');
       params.push(party_id);
-      pc++;
     }
     if (search) {
-      conditions.push(`(v.voucher_number LIKE $${pc} OR v.party_name LIKE $${pc} OR v.narration LIKE $${pc})`);
-      params.push(`%${search}%`);
-      pc++;
+      conditions.push('(v.voucher_number LIKE ? OR v.party_name LIKE ? OR v.narration LIKE ?)');
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -166,8 +157,8 @@ router.get('/', async (req, res) => {
       LEFT JOIN users au ON v.approved_by = au.id
       ${where}
       ORDER BY v.voucher_date DESC, v.created_at DESC
-      LIMIT $${pc} OFFSET $${pc + 1}
-    `, [...params, limit, offset]);
+      LIMIT ? OFFSET ?
+    `, [...params, parseInt(limit, 10), parseInt(offset, 10)]);
 
     res.json({
       success: true,
@@ -182,16 +173,18 @@ router.get('/', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/vouchers/summary — Dashboard summary
-// ─────────────────────────────────────────────────────────────────────────────
-router.get('/summary', async (req, res) => {
+router.get('/summary', requirePermission('view_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { from_date, to_date } = req.query;
     const now = new Date();
     const fyStart = now.getMonth() >= 3 ? `${now.getFullYear()}-04-01` : `${now.getFullYear() - 1}-04-01`;
     const fromDate = from_date || fyStart;
     const toDate = to_date || now.toISOString().split('T')[0];
+
+    if (new Date(fromDate) > new Date(toDate)) {
+      return res.status(400).json({ success: false, message: 'from_date must be <= to_date' });
+    }
 
     const result = await query(`
       SELECT voucher_type,
@@ -201,10 +194,10 @@ router.get('/summary', async (req, res) => {
              SUM(CASE WHEN status = 'pending_approval' THEN amount ELSE 0 END) as pending_amount,
              SUM(CASE WHEN status = 'draft' THEN amount ELSE 0 END) as draft_amount
       FROM vouchers
-      WHERE voucher_date >= $1 AND voucher_date <= $2
+      WHERE voucher_date >= ? AND voucher_date <= ?
         AND status != 'cancelled'
       GROUP BY voucher_type
-      ORDER BY voucher_type
+      ORDER BY voucher_type ASC
     `, [fromDate, toDate]);
 
     // Pending approval count for badge
@@ -213,11 +206,20 @@ router.get('/summary', async (req, res) => {
       FROM vouchers
       WHERE status = 'pending_approval'
     `);
+    
+    // Parse numeric strings from aggregation
+    const parsedData = result.rows.map(r => ({
+      ...r,
+      total_amount: parseFloat(r.total_amount || 0) || 0,
+      posted_amount: parseFloat(r.posted_amount || 0) || 0,
+      pending_amount: parseFloat(r.pending_amount || 0) || 0,
+      draft_amount: parseFloat(r.draft_amount || 0) || 0
+    }));
 
     res.json({
       success: true,
       data: {
-        by_type: result.rows,
+        by_type: parsedData,
         pending_approval_count: pendingResult.rows[0].pending_count,
         period: { from: fromDate, to: toDate }
       },
@@ -229,10 +231,8 @@ router.get('/summary', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/vouchers/next-number/:type — Preview next voucher number
-// ─────────────────────────────────────────────────────────────────────────────
-router.get('/next-number/:type', async (req, res) => {
+router.get('/next-number/:type', requirePermission('create_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { type } = req.params;
     const { date } = req.query;
@@ -248,7 +248,7 @@ router.get('/next-number/:type', async (req, res) => {
     // Get current counter without incrementing
     const result = await query(`
       SELECT last_number FROM voucher_counters
-      WHERE voucher_type = $1 AND financial_year = $2
+      WHERE voucher_type = ? AND financial_year = ?
     `, [type, fy]);
 
     const nextNum = (result.rows.length > 0 ? result.rows[0].last_number : 0) + 1;
@@ -260,21 +260,19 @@ router.get('/next-number/:type', async (req, res) => {
     res.status(500).json({ success: false, message: 'Failed to get next voucher number' });
   }
 });
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/vouchers/aging — Get aging report for vendors
-// ─────────────────────────────────────────────────────────────────────────────
-router.get('/aging', async (req, res, next) => {
+router.get('/aging', requirePermission('view_vouchers', 'manage_vouchers'), async (req, res, next) => {
   try {
     const result = await query(`
       SELECT 
         v.id, v.voucher_number, v.voucher_date, v.amount, v.due_date,
         v.party_id, v.party_name,
-        CAST(julianday('now') - julianday(v.due_date) AS INTEGER) as days_overdue
+        DATEDIFF(CURDATE(), v.due_date) as days_overdue
       FROM vouchers v
       WHERE v.party_type = 'vendor' 
         AND v.status = 'posted'
         AND v.due_date IS NOT NULL
-        AND v.due_date < date('now')
+        AND v.due_date < CURDATE()
       ORDER BY days_overdue DESC
     `);
     
@@ -301,10 +299,8 @@ router.get('/aging', async (req, res, next) => {
 });
 
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/vouchers/:id — Get single voucher
-// ─────────────────────────────────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('view_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { id } = req.params;
     const result = await query(`
@@ -318,7 +314,7 @@ router.get('/:id', async (req, res) => {
       LEFT JOIN bank_accounts ca ON v.credit_account_id = ca.id
       LEFT JOIN users cu ON v.created_by = cu.id
       LEFT JOIN users au ON v.approved_by = au.id
-      WHERE v.id = $1
+      WHERE v.id = ?
     `, [id]);
 
     if (result.rows.length === 0) {
@@ -332,10 +328,9 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/vouchers — Create a new voucher
-// ─────────────────────────────────────────────────────────────────────────────
-router.post('/', async (req, res) => {
+router.post('/', requirePermission('create_vouchers', 'manage_vouchers'), async (req, res) => {
+  let conn;
   try {
     const { error, value } = voucherSchema.validate(req.body);
     if (error) {
@@ -356,20 +351,36 @@ router.post('/', async (req, res) => {
 
     // Validate accounts exist
     if (debit_account_id) {
-      const da = await query('SELECT id FROM bank_accounts WHERE id = $1 AND is_active = 1', [debit_account_id]);
+      const da = await query('SELECT id FROM bank_accounts WHERE id = ? AND is_active = 1', [debit_account_id]);
       if (da.rows.length === 0) {
         return res.status(400).json({ success: false, message: 'Debit account not found or inactive' });
       }
     }
     if (credit_account_id) {
-      const ca = await query('SELECT id FROM bank_accounts WHERE id = $1 AND is_active = 1', [credit_account_id]);
+      const ca = await query('SELECT id FROM bank_accounts WHERE id = ? AND is_active = 1', [credit_account_id]);
       if (ca.rows.length === 0) {
         return res.status(400).json({ success: false, message: 'Credit account not found or inactive' });
       }
     }
 
-    // Generate voucher number
-    const voucher_number = await getNextVoucherNumber(voucher_type, voucher_date);
+    if (debit_account_id && credit_account_id && debit_account_id === credit_account_id) {
+      return res.status(400).json({ success: false, message: 'Debit and credit accounts must be different' });
+    }
+    if (['journal', 'contra'].includes(voucher_type)) {
+      if (!debit_account_id || !credit_account_id) {
+        return res.status(400).json({ success: false, message: 'Both debit and credit accounts are required for double-entry vouchers' });
+      }
+    }
+    
+    if (!debit_account_id && !credit_account_id) {
+      return res.status(400).json({ success: false, message: 'At least one account must be provided' });
+    }
+
+    conn = await getActivePool().getConnection();
+    await conn.query('START TRANSACTION');
+
+    // Generate voucher number transactionally
+    const voucher_number = await getNextVoucherNumber(conn, voucher_type, voucher_date);
 
     // Initial status: pending_approval (approval workflow enabled)
     const initialStatus = 'pending_approval';
@@ -377,7 +388,7 @@ router.post('/', async (req, res) => {
     // Calculate due_date if vendor
     let due_date = null;
     if (party_type === 'vendor' && party_id) {
-      const vendorRes = await query('SELECT payment_terms_days FROM vendors WHERE id = $1', [party_id]);
+      const vendorRes = await query('SELECT payment_terms_days FROM vendors WHERE id = ?', [party_id]);
       if (vendorRes.rows.length > 0 && vendorRes.rows[0].payment_terms_days > 0) {
         const d = new Date(voucher_date);
         d.setDate(d.getDate() + vendorRes.rows[0].payment_terms_days);
@@ -385,7 +396,7 @@ router.post('/', async (req, res) => {
       }
     }
 
-    const result = await query(`
+    const [result] = await conn.query(`
       INSERT INTO vouchers (
         voucher_number, voucher_type, voucher_date, amount,
         debit_account_id, credit_account_id,
@@ -393,8 +404,7 @@ router.post('/', async (req, res) => {
         reference_type, reference_id,
         narration, cheque_number, cheque_date, transaction_ref,
         status, created_by, category, due_date
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-      RETURNING *
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       voucher_number, voucher_type, voucher_date, amount,
       debit_account_id || null, credit_account_id || null,
@@ -404,27 +414,31 @@ router.post('/', async (req, res) => {
       initialStatus, req.user.userId, category || null, due_date
     ]);
 
+    const [newVoucher] = await conn.query('SELECT * FROM vouchers WHERE id = ?', [result.insertId]);
+    await conn.query('COMMIT');
+
     res.status(201).json({
       success: true,
-      data: result.rows[0],
+      data: newVoucher[0],
       message: `${VOUCHER_TYPE_LABELS[voucher_type]} ${voucher_number} created — pending approval`
     });
   } catch (error) {
+    if (conn) await conn.query('ROLLBACK');
     logError(error, req, { feature: 'vouchers' });
     logger.error('Create voucher error:', error);
     res.status(500).json({ success: false, message: 'Failed to create voucher: ' + error.message });
+  } finally {
+    if (conn) conn.release();
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // PUT /api/vouchers/:id — Edit a draft/pending voucher
-// ─────────────────────────────────────────────────────────────────────────────
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePermission('edit_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { id } = req.params;
 
     // Only draft or pending_approval vouchers can be edited
-    const existing = await query('SELECT status FROM vouchers WHERE id = $1', [id]);
+    const existing = await query('SELECT status FROM vouchers WHERE id = ?', [id]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Voucher not found' });
     }
@@ -445,16 +459,15 @@ router.put('/:id', async (req, res) => {
       narration, cheque_number, cheque_date, transaction_ref
     } = value;
 
-    const result = await query(`
+    await query(`
       UPDATE vouchers SET
-        voucher_type = $1, voucher_date = $2, amount = $3,
-        debit_account_id = $4, credit_account_id = $5,
-        party_type = $6, party_id = $7, party_name = $8,
-        reference_type = $9, reference_id = $10,
-        narration = $11, cheque_number = $12, cheque_date = $13, transaction_ref = $14,
+        voucher_type = ?, voucher_date = ?, amount = ?,
+        debit_account_id = ?, credit_account_id = ?,
+        party_type = ?, party_id = ?, party_name = ?,
+        reference_type = ?, reference_id = ?,
+        narration = ?, cheque_number = ?, cheque_date = ?, transaction_ref = ?,
         updated_at = CURRENT_TIMESTAMP
-      WHERE id = $15
-      RETURNING *
+      WHERE id = ?
     `, [
       voucher_type, voucher_date, amount,
       debit_account_id || null, credit_account_id || null,
@@ -463,42 +476,44 @@ router.put('/:id', async (req, res) => {
       narration || null, cheque_number || null, cheque_date || null, transaction_ref || null,
       id
     ]);
+    const updated = await query('SELECT * FROM vouchers WHERE id = ?', [id]);
 
-    res.json({ success: true, data: result.rows[0], message: 'Voucher updated successfully' });
+    res.json({ success: true, data: updated.rows[0], message: 'Voucher updated successfully' });
   } catch (error) {
     logError(error, req, { feature: 'vouchers' });
     res.status(500).json({ success: false, message: 'Failed to update voucher' });
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/vouchers/:id/approve — Approve and post a voucher
-// ─────────────────────────────────────────────────────────────────────────────
-router.post('/:id/approve', async (req, res) => {
+router.post('/:id/approve', requirePermission('approve_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { id } = req.params;
 
-    const existing = await query('SELECT * FROM vouchers WHERE id = $1', [id]);
+    const existing = await query('SELECT * FROM vouchers WHERE id = ?', [id]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Voucher not found' });
     }
     if (existing.rows[0].status !== 'pending_approval') {
       return res.status(400).json({ success: false, message: 'Only pending approval vouchers can be approved' });
     }
+    if (req.user.userId === existing.rows[0].created_by && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Cannot approve own vouchers' });
+    }
 
-    const result = await query(`
+    await query(`
       UPDATE vouchers
       SET status = 'posted',
-          approved_by = $1,
+          approved_by = ?,
           approval_date = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = $2
-      RETURNING *
+      WHERE id = ?
     `, [req.user.userId, id]);
+    const updated = await query('SELECT * FROM vouchers WHERE id = ?', [id]);
 
     res.json({
       success: true,
-      data: result.rows[0],
+      data: updated.rows[0],
       message: `Voucher ${existing.rows[0].voucher_number} approved and posted`
     });
   } catch (error) {
@@ -507,10 +522,8 @@ router.post('/:id/approve', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/vouchers/:id/cancel — Cancel a voucher
-// ─────────────────────────────────────────────────────────────────────────────
-router.post('/:id/cancel', async (req, res) => {
+router.post('/:id/cancel', requirePermission('delete_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { id } = req.params;
     const { reason } = req.body;
@@ -519,28 +532,31 @@ router.post('/:id/cancel', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Cancellation reason is required' });
     }
 
-    const existing = await query('SELECT * FROM vouchers WHERE id = $1', [id]);
+    const existing = await query('SELECT * FROM vouchers WHERE id = ?', [id]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Voucher not found' });
     }
     if (existing.rows[0].status === 'cancelled') {
       return res.status(400).json({ success: false, message: 'Voucher is already cancelled' });
     }
+    if (existing.rows[0].status === 'posted') {
+      return res.status(400).json({ success: false, message: 'Cannot cancel a posted voucher directly' });
+    }
 
-    const result = await query(`
+    await query(`
       UPDATE vouchers
       SET status = 'cancelled',
-          cancelled_by = $1,
+          cancelled_by = ?,
           cancellation_date = CURRENT_TIMESTAMP,
-          cancellation_reason = $2,
+          cancellation_reason = ?,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = $3
-      RETURNING *
+      WHERE id = ?
     `, [req.user.userId, reason.trim(), id]);
+    const updated = await query('SELECT * FROM vouchers WHERE id = ?', [id]);
 
     res.json({
       success: true,
-      data: result.rows[0],
+      data: updated.rows[0],
       message: `Voucher ${existing.rows[0].voucher_number} cancelled`
     });
   } catch (error) {
@@ -549,31 +565,35 @@ router.post('/:id/cancel', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/vouchers/bulk-approve — Approve multiple vouchers
-// ─────────────────────────────────────────────────────────────────────────────
-router.post('/bulk-approve', async (req, res) => {
+router.post('/bulk-approve', requirePermission('approve_vouchers', 'manage_vouchers'), async (req, res) => {
   try {
     const { voucher_ids } = req.body;
     if (!Array.isArray(voucher_ids) || voucher_ids.length === 0) {
       return res.status(400).json({ success: false, message: 'No voucher IDs provided' });
     }
 
-    const placeholders = voucher_ids.map((_, i) => `$${i + 1}`).join(', ');
-    const result = await query(`
-      UPDATE vouchers
-      SET status = 'posted',
-          approved_by = $${voucher_ids.length + 1},
-          approval_date = CURRENT_TIMESTAMP,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id IN (${placeholders}) AND status = 'pending_approval'
-      RETURNING id, voucher_number
-    `, [...voucher_ids, req.user.userId]);
+    const placeholders = voucher_ids.map(() => '?').join(', ');
+    const toApprove = await query(
+      `SELECT id, voucher_number FROM vouchers WHERE id IN (${placeholders}) AND status = 'pending_approval'`,
+      voucher_ids
+    );
+    if (toApprove.rows.length > 0) {
+      await query(
+        `UPDATE vouchers
+         SET status = 'posted',
+             approved_by = ?,
+             approval_date = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id IN (${placeholders}) AND status = 'pending_approval'`,
+        [req.user.userId, ...voucher_ids]
+      );
+    }
 
     res.json({
       success: true,
-      message: `${result.rows.length} voucher(s) approved and posted`,
-      data: result.rows
+      message: `${toApprove.rows.length} voucher(s) approved and posted`,
+      data: toApprove.rows
     });
   } catch (error) {
     logError(error, req, { feature: 'vouchers' });
@@ -582,14 +602,14 @@ router.post('/bulk-approve', async (req, res) => {
 });
 
 // Make Voucher Recurring
-router.post('/:id/recurring', async (req, res, next) => {
+router.post('/:id/recurring', requirePermission('create_vouchers', 'manage_vouchers'), async (req, res, next) => {
   try {
     const { frequency, next_run_date } = req.body;
     if (!frequency || !next_run_date) {
       return res.status(400).json({ success: false, message: 'Frequency and next run date are required' });
     }
 
-    const checkRes = await query('SELECT id FROM vouchers WHERE id = $1', [req.params.id]);
+    const checkRes = await query('SELECT id FROM vouchers WHERE id = ?', [req.params.id]);
     const voucher = checkRes.rows[0];
     if (!voucher) {
       return res.status(404).json({ success: false, message: 'Voucher not found' });
@@ -597,7 +617,7 @@ router.post('/:id/recurring', async (req, res, next) => {
 
     await query(`
       INSERT INTO recurring_vouchers (template_voucher_id, frequency, next_run_date, created_by)
-      VALUES ($1, $2, $3, $4)
+      VALUES (?, ?, ?, ?)
     `, [req.params.id, frequency, next_run_date, req.user.userId]);
     
     res.json({ success: true, message: 'Voucher marked as recurring successfully' });

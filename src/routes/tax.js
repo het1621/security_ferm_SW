@@ -29,7 +29,31 @@ const { getIndianFinancialYear } = require('../services/utils/dateCalculator');
 
 router.use(authMiddleware);
 
-// ─── Tax Computation (pure calculation, no DB) ──────────────────────────────
+// Enforce that non-payroll users can only view/submit their own tax declaration.
+async function requireSelfOrPayroll(req, res, next) {
+  try {
+    if (req.user.role === 'admin' || (req.user.permissions || []).includes('manage_payroll')) {
+      return next();
+    }
+    const empId = parseInt(req.params.empId, 10);
+    if (!Number.isInteger(empId) || empId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid employee ID' });
+    }
+    const empCheck = await query(
+      'SELECT id FROM employees WHERE id = ? AND LOWER(email) = LOWER(?)',
+      [empId, req.user.email || '']
+    );
+    if (empCheck.rows.length === 0) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+    return next();
+  } catch (err) {
+    logger.error('Tax ownership check error:', err.message);
+    return res.status(500).json({ success: false, message: 'Authorization check failed' });
+  }
+}
+
+// Tax Computation (pure calculation, no DB)
 
 router.post('/compute', requirePermission('manage_payroll'), async (req, res) => {
   try {
@@ -116,7 +140,7 @@ router.post('/compare-regimes', requirePermission('manage_payroll'), async (req,
   }
 });
 
-// ─── Professional Tax ───────────────────────────────────────────────────────
+// Professional Tax
 
 router.get('/professional-tax/:state', async (req, res) => {
   try {
@@ -136,9 +160,9 @@ router.get('/professional-tax/:state', async (req, res) => {
   }
 });
 
-// ─── Declarations ───────────────────────────────────────────────────────────
+// Declarations
 
-router.get('/declaration/:empId/:fy', async (req, res) => {
+router.get('/declaration/:empId/:fy', requireSelfOrPayroll, async (req, res) => {
   try {
     const decl = await taxCalculator.getDeclaration(parseInt(req.params.empId), req.params.fy);
     res.json({ success: true, data: decl });
@@ -195,7 +219,7 @@ router.post('/declaration/:empId/:fy', requirePermission('manage_payroll'), asyn
   }
 });
 
-router.post('/declaration/:empId/:fy/submit', async (req, res) => {
+router.post('/declaration/:empId/:fy/submit', requireSelfOrPayroll, async (req, res) => {
   try {
     const result = await taxCalculator.submitDeclaration(parseInt(req.params.empId), req.params.fy);
     res.json({ success: true, data: result });
@@ -214,7 +238,7 @@ router.post('/declaration/:empId/:fy/submit', async (req, res) => {
 
 router.post('/declaration/:empId/:fy/verify', requirePermission('manage_payroll'), async (req, res) => {
   try {
-    const result = await taxCalculator.verifyDeclaration(parseInt(req.params.empId), req.params.fy, req.user.id);
+    const result = await taxCalculator.verifyDeclaration(parseInt(req.params.empId), req.params.fy, req.user.userId);
     res.json({ success: true, data: result });
   } catch (err) {
     logError({
@@ -229,7 +253,7 @@ router.post('/declaration/:empId/:fy/verify', requirePermission('manage_payroll'
   }
 });
 
-// ─── Tax History ────────────────────────────────────────────────────────────
+// Tax History
 
 router.get('/history/:empId/:fy', requirePermission('manage_payroll'), async (req, res) => {
   try {
@@ -248,7 +272,7 @@ router.get('/history/:empId/:fy', requirePermission('manage_payroll'), async (re
   }
 });
 
-// ─── Employee Tax Summary ───────────────────────────────────────────────────
+// Employee Tax Summary
 
 router.get('/employee-summary/:empId', requirePermission('manage_payroll'), async (req, res) => {
   try {
@@ -262,7 +286,7 @@ router.get('/employee-summary/:empId', requirePermission('manage_payroll'), asyn
               ss.other_allowances, ss.pf_percentage
        FROM employees e
        LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-       WHERE e.id = $1`,
+       WHERE e.id = ?`,
       [empId]
     );
     if (empResult.rows.length === 0) return res.status(404).json({ success: false, message: 'Employee not found' });
@@ -279,7 +303,7 @@ router.get('/employee-summary/:empId', requirePermission('manage_payroll'), asyn
     // Get YTD TDS
     const tdsResult = await query(
       `SELECT COALESCE(SUM(monthly_tds), 0) as ytd_tds FROM tax_computation_log 
-       WHERE employee_id = $1 AND financial_year = $2`,
+       WHERE employee_id = ? AND financial_year = ?`,
       [empId, fy]
     );
 

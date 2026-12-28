@@ -2,7 +2,7 @@
 -- Every financial transaction saves a snapshot here
 
 CREATE TABLE IF NOT EXISTS saved_statements (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     
     -- Domain classification
     domain VARCHAR(20) NOT NULL CHECK (domain IN ('invoice', 'vendor', 'gst', 'tds', 'payroll')),
@@ -22,8 +22,8 @@ CREATE TABLE IF NOT EXISTS saved_statements (
     pdf_path VARCHAR(500),
     
     -- Financial summary fields for quick display
-    total_amount REAL DEFAULT 0,
-    tax_amount REAL DEFAULT 0,
+    total_amount DOUBLE DEFAULT 0,
+    tax_amount DOUBLE DEFAULT 0,
     
     -- Contextual metadata
     period_from DATE,
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS saved_statements (
     is_archived INTEGER DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_saved_statements_domain ON saved_statements(domain);
-CREATE INDEX IF NOT EXISTS idx_saved_statements_party ON saved_statements(party_name);
-CREATE INDEX IF NOT EXISTS idx_saved_statements_date ON saved_statements(generated_at);
-CREATE INDEX IF NOT EXISTS idx_saved_statements_ref ON saved_statements(reference_id, reference_type);
+CREATE INDEX idx_saved_statements_domain ON saved_statements(domain);
+CREATE INDEX idx_saved_statements_party ON saved_statements(party_name);
+CREATE INDEX idx_saved_statements_date ON saved_statements(generated_at);
+CREATE INDEX idx_saved_statements_ref ON saved_statements(reference_id, reference_type);

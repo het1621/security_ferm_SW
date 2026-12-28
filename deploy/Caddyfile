@@ -1,0 +1,28 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# Primary SaaS apex/app domain + wildcard tenant subdomains.
+# Note: wildcard TLS certificates require a DNS-01 challenge plugin in Caddy
+# (e.g., Route 53 or Cloudflare DNS), OR terminate TLS at AWS ALB / Cloudflare.
+{$BASE_DOMAIN}, *.{$BASE_DOMAIN} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	request_body {
+		max_size 15MB
+	}
+
+	reverse_proxy api:3000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

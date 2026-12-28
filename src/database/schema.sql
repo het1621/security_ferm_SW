@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     created_by INT,
     permissions TEXT,
+    token_version INT NOT NULL DEFAULT 0,
     reset_token VARCHAR(64),
     reset_token_expires DATETIME,
     CONSTRAINT chk_users_role CHECK (role IN ('admin', 'manager', 'accountant', 'employee'))
@@ -104,9 +105,12 @@ CREATE TABLE IF NOT EXISTS employees (
     date_of_birth DATE,
     address TEXT,
     city VARCHAR(100),
-    aadhar_number VARCHAR(12),
-    pan_number VARCHAR(10),
-    bank_account_number VARCHAR(25),
+    aadhar_number VARCHAR(255),
+    pan_number VARCHAR(255),
+    bank_account_number VARCHAR(255),
+    aadhar_hash CHAR(64),
+    pan_hash CHAR(64),
+    bank_account_hash CHAR(64),
     bank_ifsc_code VARCHAR(15),
     bank_name VARCHAR(100),
     bank_account_holder_name VARCHAR(255),
@@ -118,6 +122,8 @@ CREATE TABLE IF NOT EXISTS employees (
     emergency_contact_phone VARCHAR(20),
     notes TEXT,
     is_active TINYINT(1) DEFAULT 1,
+    is_erased TINYINT(1) NOT NULL DEFAULT 0,
+    erased_at DATETIME NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (salary_structure_id) REFERENCES salary_structures(id) ON DELETE SET NULL,
@@ -129,6 +135,9 @@ CREATE INDEX idx_employees_joining ON employees(date_of_joining);
 CREATE INDEX idx_employees_active ON employees(is_active);
 CREATE INDEX idx_employees_client_id ON employees(assigned_client_id);
 CREATE INDEX idx_employees_salary_struct ON employees(salary_structure_id);
+CREATE INDEX idx_employees_aadhar_hash ON employees(aadhar_hash);
+CREATE INDEX idx_employees_pan_hash ON employees(pan_hash);
+CREATE INDEX idx_employees_bank_hash ON employees(bank_account_hash);
 
 -- ============================================================
 -- 5. ATTENDANCE TABLE
@@ -264,7 +273,7 @@ CREATE TABLE IF NOT EXISTS payroll (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     created_by INT,
     UNIQUE KEY uq_payroll (employee_id, payroll_month),
-    CONSTRAINT chk_payroll_status CHECK (payment_status IN ('pending','paid','cancelled')),
+    CONSTRAINT chk_payroll_status CHECK (payment_status IN ('pending','approved','paid','cancelled')),
     FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE RESTRICT,
     FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 );
@@ -321,7 +330,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     ip_address VARCHAR(45),
     description TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT chk_audit_action CHECK (action IN ('create','update','delete','login','logout')),
+    CONSTRAINT chk_audit_action CHECK (action IN ('create','update','delete','login','logout','view','export')),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
@@ -413,15 +422,7 @@ INSERT IGNORE INTO salary_structures (name, base_salary, dearness_allowance, hou
 ('Head Guard - Grade C', 28000, 3000, 2500, 12.0),
 ('Supervisor - Grade D', 35000, 4000, 3000, 12.0);
 
--- ============================================================
--- SAMPLE CLIENTS (for fresh installs)
--- ============================================================
-INSERT IGNORE INTO clients (name, address, city, state, phone, contact_person, monthly_rate, contract_start_date) VALUES
-('Shanti Apartment Society', 'Plot 12, SG Highway, Bodakdev', 'Ahmedabad', 'Gujarat', '9876543210', 'Ramesh Patel', 45000, '2025-01-01'),
-('Green Valley Complex', '34, Science City Road, Sola', 'Ahmedabad', 'Gujarat', '9876543211', 'Sunil Shah', 55000, '2025-02-01'),
-('Sunrise Residency', '78, Bopal Road, Ghuma', 'Ahmedabad', 'Gujarat', '9876543212', 'Kavita Mehta', 38000, '2025-03-01'),
-('Royal Heights', '22, Prahlad Nagar, Anandnagar', 'Ahmedabad', 'Gujarat', '9876543213', 'Ajay Desai', 62000, '2025-01-15'),
-('Metro Tower', '5, CG Road, Navrangpura', 'Ahmedabad', 'Gujarat', '9876543214', 'Priya Joshi', 75000, '2024-12-01');
+-- Sample demo clients live in src/database/seed.js so fresh SaaS tenant databases start empty.
 
 CREATE TABLE IF NOT EXISTS employee_documents (
   id INT AUTO_INCREMENT PRIMARY KEY,
@@ -431,3 +432,93 @@ CREATE TABLE IF NOT EXISTS employee_documents (
   uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY(employee_id) REFERENCES employees(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS invoice_sequences (
+  financial_year VARCHAR(10) PRIMARY KEY,
+  last_number INT NOT NULL DEFAULT 0,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS payment_idempotency_keys (
+  idempotency_key VARCHAR(128) PRIMARY KEY,
+  invoice_id INT NOT NULL,
+  payment_id INT NOT NULL,
+  response_json LONGTEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS financial_audit_events (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  entity_type VARCHAR(50) NOT NULL,
+  entity_id INT NOT NULL,
+  event_type VARCHAR(50) NOT NULL,
+  amount DECIMAL(12,2) NOT NULL DEFAULT 0,
+  payload_json LONGTEXT,
+  actor_id INT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_fin_audit_entity (entity_type, entity_id),
+  INDEX idx_fin_audit_event (event_type, created_at)
+);
+
+CREATE TABLE IF NOT EXISTS dpdp_consents (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  subject_type ENUM('employee', 'user', 'client_contact') NOT NULL,
+  subject_id INT NOT NULL,
+  purpose VARCHAR(120) NOT NULL,
+  notice_version VARCHAR(32) NOT NULL DEFAULT '1.0',
+  consented TINYINT(1) NOT NULL DEFAULT 1,
+  consented_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  withdrawn_at DATETIME NULL,
+  ip_address VARCHAR(45) NULL,
+  metadata_json TEXT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_dpdp_consents_subject (subject_type, subject_id),
+  INDEX idx_dpdp_consents_purpose (purpose)
+);
+
+CREATE TABLE IF NOT EXISTS dpdp_requests (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  request_type ENUM('access_export', 'erasure', 'correction', 'withdrawal') NOT NULL,
+  subject_type ENUM('employee', 'user', 'client_contact') NOT NULL,
+  subject_id INT NOT NULL,
+  requested_by INT NULL,
+  status ENUM('pending', 'completed', 'partially_retained', 'rejected') NOT NULL DEFAULT 'pending',
+  retention_reason TEXT NULL,
+  result_summary_json LONGTEXT NULL,
+  completed_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_dpdp_requests_subject (subject_type, subject_id),
+  INDEX idx_dpdp_requests_status (status)
+);
+
+CREATE TABLE IF NOT EXISTS dpdp_breach_logs (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  severity ENUM('low', 'medium', 'high', 'critical') NOT NULL DEFAULT 'high',
+  summary TEXT NOT NULL,
+  affected_records_count INT NOT NULL DEFAULT 0,
+  detected_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  reported_to_board_at DATETIME NULL,
+  reported_to_principals_at DATETIME NULL,
+  containment_notes TEXT NULL,
+  reported_by INT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_dpdp_breach_severity (severity, detected_at)
+);
+
+CREATE TABLE IF NOT EXISTS dpdp_retention_policies (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  data_category VARCHAR(64) NOT NULL UNIQUE,
+  retention_days INT NOT NULL,
+  legal_basis VARCHAR(255) NOT NULL,
+  auto_purge TINYINT(1) NOT NULL DEFAULT 0,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+INSERT IGNORE INTO dpdp_retention_policies (data_category, retention_days, legal_basis, auto_purge) VALUES
+  ('payroll_tax_records', 2920, 'Income Tax Act / Labour statutes (8 years minimum retention)', 0),
+  ('gst_invoices', 2920, 'CGST Act Section 36 (72 months from annual return, 8 years conservative)', 0),
+  ('audit_logs', 1825, 'Internal security and statutory audit trail (5 years)', 0),
+  ('attendance_logs', 1095, 'Labour register compliance (3 years)', 0),
+  ('error_logs', 90, 'Operational diagnostics (resolved logs only)', 1),
+  ('refresh_tokens', 30, 'Session hygiene (expired tokens)', 1);

@@ -5,7 +5,7 @@ $dataDir = "$InstallDir\data"
 $baseDirFwd = $InstallDir.Replace('\', '/')
 $dataDirFwd = $dataDir.Replace('\', '/')
 
-$iniContent = "[mysqld]`nbasedir=$baseDirFwd`ndatadir=$dataDirFwd`nport=3306`ndefault-authentication-plugin=mysql_native_password`ncharacter-set-server=utf8mb4`ncollation-server=utf8mb4_unicode_ci`nmax_connections=100`n`n[mysql]`ndefault-character-set=utf8mb4`n`n[client]`ndefault-character-set=utf8mb4`nport=3306"
+$iniContent = "[mysqld]`nbasedir=$baseDirFwd`ndatadir=$dataDirFwd`nport=3306`nbind-address=127.0.0.1`ndefault-authentication-plugin=caching_sha2_password`ncharacter-set-server=utf8mb4`ncollation-server=utf8mb4_unicode_ci`nmax_connections=100`n`n[mysql]`ndefault-character-set=utf8mb4`n`n[client]`ndefault-character-set=utf8mb4`nport=3306"
 $myIniPath = "$InstallDir\my.ini"
 $enc = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($myIniPath, $iniContent, $enc)
@@ -32,8 +32,6 @@ Start-Sleep -Seconds 6
 # Add to PATH
 $env:PATH = "$InstallDir\bin;$env:PATH"
 
-# Create database
-Write-Host "Creating database..." -ForegroundColor Yellow
-& "$InstallDir\bin\mysql.exe" -u root "--connect-timeout=10" -e "CREATE DATABASE IF NOT EXISTS security_firm_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" 2>&1
-Write-Host "Done! MySQL running on localhost:3306 (root, no password)" -ForegroundColor Cyan
-Write-Host "Database: security_firm_db" -ForegroundColor Cyan
+# Next step: secure root and provision dedicated non-root user
+Write-Host "MySQL started on 127.0.0.1:3306." -ForegroundColor Cyan
+Write-Host "Run scripts/create_db.ps1 -AppUser security_app -AppPassword <strong-password> and set DB_USER/DB_PASSWORD in .env." -ForegroundColor Yellow

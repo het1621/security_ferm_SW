@@ -5,13 +5,12 @@ const { query } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { saveStatement } = require('../utils/statementSaver');
 const { logError } = require('../utils/errorLogger');
+const Decimal = require('decimal.js');
 
 router.use(authMiddleware);
 router.use(requirePermission('view_pl_account'));
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/pl-account — Generate full Profit & Loss statement
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
     const { from_date, to_date, compare } = req.query;
@@ -25,6 +24,13 @@ router.get('/', async (req, res) => {
     const fromDate = from_date || fyStart;
     const toDate = to_date || now.toISOString().split('T')[0];
 
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return res.status(400).json({ success: false, message: 'Invalid date format' });
+    }
+    if (new Date(fromDate) > new Date(toDate)) {
+      return res.status(400).json({ success: false, message: 'from_date must be <= to_date' });
+    }
+
     const currentPeriod = await buildPeriodData(fromDate, toDate);
 
     let previousPeriod = null;
@@ -35,9 +41,10 @@ router.get('/', async (req, res) => {
       previousPeriod = await buildPeriodData(prevFrom, prevTo);
     }
 
-    // Monthly trend for 12 months of the year containing fromDate
-    const trendYear = parseInt(fromDate.substring(0, 4));
-    const monthlyTrend = await buildMonthlyTrend(trendYear, trendYear + 1);
+    // Monthly trend for the requested date range
+    const startYear = parseInt(fromDate.substring(0, 4));
+    const endYear = parseInt(toDate.substring(0, 4)) || startYear + 1;
+    const monthlyTrend = await buildMonthlyTrend(fromDate, toDate);
 
     res.json({
       success: true,
@@ -54,9 +61,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/pl-account/generate — Generate & save to Statement Archive
-// ─────────────────────────────────────────────────────────────────────────────
 router.post('/generate', async (req, res) => {
   try {
     const { from_date, to_date } = req.body;
@@ -67,6 +72,13 @@ router.post('/generate', async (req, res) => {
 
     const fromDate = from_date || fyStart;
     const toDate = to_date || now.toISOString().split('T')[0];
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return res.status(400).json({ success: false, message: 'Invalid date format' });
+    }
+    if (new Date(fromDate) > new Date(toDate)) {
+      return res.status(400).json({ success: false, message: 'from_date must be <= to_date' });
+    }
 
     const periodData = await buildPeriodData(fromDate, toDate);
 
@@ -99,7 +111,7 @@ router.post('/generate', async (req, res) => {
   }
 });
 
-// ─── HELPERS ─────────────────────────────────────────────────────────────────
+// HELPERS
 
 function shiftYear(dateStr, offset) {
   const d = new Date(dateStr);
@@ -114,15 +126,16 @@ function formatDateShort(dateStr) {
 }
 
 async function buildPeriodData(fromDate, toDate) {
-  // ── 1. INCOME ──────────────────────────────────────────────────────────────
+  try {
+  // 1. INCOME
   const revenueTotal = await query(
     `SELECT COALESCE(SUM(payment_received), 0) as total_collected,
             COALESCE(SUM(final_amount), 0) as total_billed,
             COUNT(*) as invoice_count
      FROM invoices
      WHERE status != 'cancelled'
-       AND invoice_date >= date($1)
-       AND invoice_date <= date($2)`,
+       AND invoice_date >= date(?)
+       AND invoice_date <= date(?)`,
     [fromDate, toDate]
   );
 
@@ -133,14 +146,14 @@ async function buildPeriodData(fromDate, toDate) {
      FROM invoices i
      JOIN clients c ON i.client_id = c.id
      WHERE i.status != 'cancelled'
-       AND i.invoice_date >= date($1)
-       AND i.invoice_date <= date($2)
+       AND i.invoice_date >= date(?)
+       AND i.invoice_date <= date(?)
      GROUP BY c.name
      ORDER BY collected DESC`,
     [fromDate, toDate]
   );
 
-  // ── 2. COST OF SERVICES (Payroll) ──────────────────────────────────────────
+  // 2. COST OF SERVICES (Payroll)
   const payrollTotal = await query(
     `SELECT COALESCE(SUM(net_salary), 0) as total_payroll,
             COALESCE(SUM(gross_salary), 0) as total_gross,
@@ -149,9 +162,9 @@ async function buildPeriodData(fromDate, toDate) {
             COALESCE(SUM(tax_deduction), 0) as total_tax,
             COUNT(DISTINCT employee_id) as employee_count
      FROM payroll
-     WHERE date(payroll_month, 'start of month') <= date($2)
-       AND (date(payroll_month, 'start of month', '+1 month', '-1 day')) >= date($1)`,
-    [fromDate, toDate]
+     WHERE DATE_FORMAT(payroll_month, '%Y-%m-01') <= DATE(?)
+       AND LAST_DAY(payroll_month) >= DATE(?)`,
+    [toDate, fromDate]
   );
 
   const payrollByEmployee = await query(
@@ -161,21 +174,21 @@ async function buildPeriodData(fromDate, toDate) {
             COUNT(p.id) as months_count
      FROM payroll p
      JOIN employees e ON p.employee_id = e.id
-     WHERE date(p.payroll_month, 'start of month') <= date($2)
-       AND (date(p.payroll_month, 'start of month', '+1 month', '-1 day')) >= date($1)
+     WHERE DATE_FORMAT(p.payroll_month, '%Y-%m-01') <= DATE(?)
+       AND LAST_DAY(p.payroll_month) >= DATE(?)
      GROUP BY e.full_name, e.employee_id
      ORDER BY net_salary DESC`,
-    [fromDate, toDate]
+    [toDate, fromDate]
   );
 
-  // ── 3. OPERATING EXPENSES ──────────────────────────────────────────────────
+  // 3. OPERATING EXPENSES
   const expenseTotal = await query(
     `SELECT COALESCE(SUM(amount), 0) as total_expenses,
             COUNT(*) as expense_count
      FROM expenses
      WHERE status IN ('approved', 'paid')
-       AND expense_date >= date($1)
-       AND expense_date <= date($2)`,
+       AND expense_date >= date(?)
+       AND expense_date <= date(?)`,
     [fromDate, toDate]
   );
 
@@ -183,8 +196,8 @@ async function buildPeriodData(fromDate, toDate) {
     `SELECT category as name, COALESCE(SUM(amount), 0) as amount, COUNT(*) as count
      FROM expenses
      WHERE status IN ('approved', 'paid')
-       AND expense_date >= date($1)
-       AND expense_date <= date($2)
+       AND expense_date >= date(?)
+       AND expense_date <= date(?)
      GROUP BY category
      HAVING SUM(amount) > 0
      ORDER BY amount DESC`,
@@ -197,15 +210,15 @@ async function buildPeriodData(fromDate, toDate) {
      FROM expenses e
      LEFT JOIN vendors v ON e.vendor_id = v.id
      WHERE e.status IN ('approved', 'paid')
-       AND e.expense_date >= date($1)
-       AND e.expense_date <= date($2)
+       AND e.expense_date >= date(?)
+       AND e.expense_date <= date(?)
      GROUP BY v.name
      HAVING SUM(e.amount) > 0
      ORDER BY amount DESC`,
     [fromDate, toDate]
   );
 
-  // ── 4. TAX SUMMARY ────────────────────────────────────────────────────────
+  // 4. TAX SUMMARY
   const gstData = await query(
     `SELECT COALESCE(SUM(cgst_amount + sgst_amount + igst_amount), 0) as gst_collected,
             COALESCE(SUM(cgst_amount), 0) as total_cgst,
@@ -213,27 +226,34 @@ async function buildPeriodData(fromDate, toDate) {
             COALESCE(SUM(igst_amount), 0) as total_igst
      FROM invoices
      WHERE status != 'cancelled'
-       AND invoice_date >= date($1)
-       AND invoice_date <= date($2)`,
+       AND invoice_date >= date(?)
+       AND invoice_date <= date(?)`,
     [fromDate, toDate]
   );
 
   const tdsData = await query(
     `SELECT COALESCE(SUM(tds_deducted), 0) as total_tds
      FROM payments
-     WHERE payment_date >= $1 AND payment_date <= $2 AND tds_deducted > 0`,
+     WHERE payment_date >= ? AND payment_date <= ? AND tds_deducted > 0`,
     [fromDate, toDate]
   );
 
-  // ── CALCULATIONS ───────────────────────────────────────────────────────────
-  const totalIncome = parseFloat(revenueTotal.rows[0].total_collected);
-  const totalBilled = parseFloat(revenueTotal.rows[0].total_billed);
-  const totalPayroll = parseFloat(payrollTotal.rows[0].total_gross);
-  const totalExpenses = parseFloat(expenseTotal.rows[0].total_expenses);
-  const grossProfit = totalIncome - totalPayroll;
-  const grossMargin = totalIncome > 0 ? parseFloat((grossProfit / totalIncome * 100).toFixed(2)) : 0;
-  const netProfit = grossProfit - totalExpenses;
-  const netMargin = totalIncome > 0 ? parseFloat((netProfit / totalIncome * 100).toFixed(2)) : 0;
+  // CALCULATIONS
+  const totalIncome = parseFloat(revenueTotal.rows[0].total_collected) || 0;
+  if (isNaN(totalIncome)) throw new Error('Invalid revenue data');
+  
+  const totalBilled = parseFloat(revenueTotal.rows[0].total_billed) || 0;
+  const totalPayroll = parseFloat(payrollTotal.rows[0].total_gross) || 0;
+  const totalExpenses = parseFloat(expenseTotal.rows[0].total_expenses) || 0;
+  
+  const grossProfit = new Decimal(totalIncome).minus(totalPayroll).toNumber();
+  const grossMargin = totalIncome > 0 ? parseFloat(new Decimal(grossProfit).dividedBy(totalIncome).times(100).toFixed(2)) : 0;
+  const netProfit = new Decimal(grossProfit).minus(totalExpenses).toNumber();
+  const netMargin = totalIncome > 0 ? parseFloat(new Decimal(netProfit).dividedBy(totalIncome).times(100).toFixed(2)) : 0;
+
+  if (grossProfit < 0) logger.warn('Gross profit is negative', { period: fromDate });
+  if (payrollByEmployee.rows.length === 0) logger.warn('No payroll data', { period: fromDate });
+
 
   return {
     period: { from: fromDate, to: toDate },
@@ -289,22 +309,25 @@ async function buildPeriodData(fromDate, toDate) {
       tds_deducted: parseFloat(tdsData.rows[0].total_tds)
     }
   };
+  } catch (err) {
+    throw new Error('Query failed in buildPeriodData: ' + err.message);
+  }
 }
 
-async function buildMonthlyTrend(startYear, endYear) {
-  const months = ['Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar'];
-  const startMonthStr = `${startYear}-04`;
-  const endMonthStr = `${endYear}-03`;
+async function buildMonthlyTrend(fromDate, toDate) {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const startMonthStr = fromDate.substring(0, 7);
+  const endMonthStr = toDate.substring(0, 7);
 
   // Bulk query 1: Revenue & Billed by month
   const revRes = await query(
-    `SELECT strftime('%Y-%m', invoice_date) as ym,
+    `SELECT DATE_FORMAT(invoice_date, '%Y-%m') as ym,
             COALESCE(SUM(payment_received), 0) as revenue,
             COALESCE(SUM(final_amount), 0) as billed
      FROM invoices
      WHERE status != 'cancelled'
-       AND strftime('%Y-%m', invoice_date) >= $1
-       AND strftime('%Y-%m', invoice_date) <= $2
+       AND DATE_FORMAT(invoice_date, '%Y-%m') >= ?
+       AND DATE_FORMAT(invoice_date, '%Y-%m') <= ?
      GROUP BY ym`,
     [startMonthStr, endMonthStr]
   );
@@ -312,11 +335,11 @@ async function buildMonthlyTrend(startYear, endYear) {
 
   // Bulk query 2: Payroll by month
   const payRes = await query(
-    `SELECT strftime('%Y-%m', payroll_month) as ym,
+    `SELECT DATE_FORMAT(payroll_month, '%Y-%m') as ym,
             COALESCE(SUM(gross_salary), 0) as payroll
      FROM payroll
-     WHERE strftime('%Y-%m', payroll_month) >= $1
-       AND strftime('%Y-%m', payroll_month) <= $2
+     WHERE DATE_FORMAT(payroll_month, '%Y-%m') >= ?
+       AND DATE_FORMAT(payroll_month, '%Y-%m') <= ?
      GROUP BY ym`,
     [startMonthStr, endMonthStr]
   );
@@ -324,22 +347,25 @@ async function buildMonthlyTrend(startYear, endYear) {
 
   // Bulk query 3: Expenses by month
   const expRes = await query(
-    `SELECT strftime('%Y-%m', expense_date) as ym,
+    `SELECT DATE_FORMAT(expense_date, '%Y-%m') as ym,
             COALESCE(SUM(amount), 0) as expenses
      FROM expenses
      WHERE status IN ('approved', 'paid')
-       AND strftime('%Y-%m', expense_date) >= $1
-       AND strftime('%Y-%m', expense_date) <= $2
+       AND DATE_FORMAT(expense_date, '%Y-%m') >= ?
+       AND DATE_FORMAT(expense_date, '%Y-%m') <= ?
      GROUP BY ym`,
     [startMonthStr, endMonthStr]
   );
   const expMap = new Map(expRes.rows.map(r => [r.ym, parseFloat(r.expenses)]));
 
   const trend = [];
-  for (let i = 0; i < 12; i++) {
-    const monthIdx = (i + 3) % 12; // April=3 → March=2
-    const year = monthIdx >= 3 ? startYear : endYear;
-    const monthNum = monthIdx + 1;
+  
+  let currentD = new Date(`${startMonthStr}-01`);
+  const endD = new Date(`${endMonthStr}-01`);
+  
+  while (currentD <= endD) {
+    const year = currentD.getFullYear();
+    const monthNum = currentD.getMonth() + 1;
     const ym = `${year}-${String(monthNum).padStart(2, '0')}`;
 
     const revRow = revMap.get(ym);
@@ -348,11 +374,11 @@ async function buildMonthlyTrend(startYear, endYear) {
     const payroll = payMap.get(ym) || 0;
     const expenses = expMap.get(ym) || 0;
 
-    const totalCosts = payroll + expenses;
-    const profit = revenue - totalCosts;
+    const totalCosts = new Decimal(payroll).plus(expenses).toNumber();
+    const profit = new Decimal(revenue).minus(totalCosts).toNumber();
 
     trend.push({
-      month: months[i],
+      month: months[monthNum - 1],
       month_num: monthNum,
       year,
       revenue,
@@ -362,6 +388,8 @@ async function buildMonthlyTrend(startYear, endYear) {
       total_costs: totalCosts,
       profit
     });
+    
+    currentD.setMonth(currentD.getMonth() + 1);
   }
 
   return trend;

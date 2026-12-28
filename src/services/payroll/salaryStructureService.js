@@ -11,7 +11,7 @@ const logger = require('../../utils/logger');
 
 class SalaryStructureService {
 
-  // ─── Structure CRUD ─────────────────────────────────────────────────────────
+  // Structure CRUD
 
   /**
    * Create a new salary structure with components.
@@ -32,7 +32,7 @@ class SalaryStructureService {
         (name, base_salary, dearness_allowance, house_rent_allowance, other_allowances,
          pf_percentage, esi_applicable, income_tax_applicable, effective_from, effective_to,
          description, template_type, ctc, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [name, base_salary, dearness_allowance, house_rent_allowance, other_allowances,
        pf_percentage, esi_applicable, income_tax_applicable,
        effective_from || new Date().toISOString().split('T')[0], effective_to,
@@ -54,7 +54,7 @@ class SalaryStructureService {
    */
   async findById(id) {
     const result = await query(
-      `SELECT * FROM salary_structures WHERE id = $1`,
+      `SELECT * FROM salary_structures WHERE id = ?`,
       [id]
     );
     if (result.rows.length === 0) return null;
@@ -67,7 +67,7 @@ class SalaryStructureService {
               sc.is_statutory, sc.is_taxable, sc.affects_pf
        FROM salary_structure_components ssc
        JOIN salary_components sc ON ssc.salary_component_id = sc.id
-       WHERE ssc.salary_structure_id = $1
+       WHERE ssc.salary_structure_id = ?
        ORDER BY sc.display_order`,
       [id]
     );
@@ -82,24 +82,23 @@ class SalaryStructureService {
   async findAll(filters = {}) {
     const { is_active, template_type, page = 1, limit = 50 } = filters;
 
-    let conditions = [];
-    let params = [];
-    let pc = 1;
+    const conditions = [];
+    const params = [];
 
-    if (is_active !== undefined) { conditions.push(`is_active = $${pc}`); params.push(is_active ? 1 : 0); pc++; }
-    if (template_type) { conditions.push(`template_type = $${pc}`); params.push(template_type); pc++; }
+    if (is_active !== undefined) { conditions.push('is_active = ?'); params.push(is_active ? 1 : 0); }
+    if (template_type) { conditions.push('template_type = ?'); params.push(template_type); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
-      `SELECT ss.*, 
+      `SELECT ss.*,
         (SELECT COUNT(*) FROM employees e WHERE e.salary_structure_id = ss.id AND e.is_active = 1) as employee_count
        FROM salary_structures ss
        ${where}
        ORDER BY ss.is_active DESC, ss.name ASC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(
@@ -126,7 +125,6 @@ class SalaryStructureService {
 
     const fields = [];
     const params = [];
-    let pc = 1;
 
     const allowedFields = [
       'name', 'base_salary', 'dearness_allowance', 'house_rent_allowance',
@@ -136,28 +134,25 @@ class SalaryStructureService {
 
     for (const field of allowedFields) {
       if (data[field] !== undefined) {
-        fields.push(`${field} = $${pc}`);
+        fields.push(`${field} = ?`);
         params.push(data[field]);
-        pc++;
       }
     }
 
-    // Recalculate CTC if salary fields changed
     const baseSal = data.base_salary ?? existing.base_salary;
     const da = data.dearness_allowance ?? existing.dearness_allowance;
     const hra = data.house_rent_allowance ?? existing.house_rent_allowance;
     const other = data.other_allowances ?? existing.other_allowances;
     const pfPct = data.pf_percentage ?? existing.pf_percentage;
     const ctc = this._calculateCTC(baseSal, da, hra, other, pfPct);
-    fields.push(`ctc = $${pc}`);
+    fields.push('ctc = ?');
     params.push(ctc);
-    pc++;
 
     if (fields.length === 0) return existing;
 
     params.push(id);
     await query(
-      `UPDATE salary_structures SET ${fields.join(', ')} WHERE id = $${pc}`,
+      `UPDATE salary_structures SET ${fields.join(', ')} WHERE id = ?`,
       params
     );
 
@@ -175,7 +170,7 @@ class SalaryStructureService {
   async delete(id) {
     // Check if any employees use this structure
     const empCheck = await query(
-      `SELECT COUNT(*) as count FROM employees WHERE salary_structure_id = $1 AND is_active = 1`,
+      `SELECT COUNT(*) as count FROM employees WHERE salary_structure_id = ? AND is_active = 1`,
       [id]
     );
     if (parseInt(empCheck.rows[0].count) > 0) {
@@ -183,13 +178,13 @@ class SalaryStructureService {
     }
 
     await query(
-      `UPDATE salary_structures SET is_active = 0 WHERE id = $1`,
+      `UPDATE salary_structures SET is_active = 0 WHERE id = ?`,
       [id]
     );
     return { success: true, message: 'Salary structure deactivated' };
   }
 
-  // ─── Component Management ──────────────────────────────────────────────────
+  // Component Management
 
   /**
    * Get all available salary components.
@@ -206,19 +201,19 @@ class SalaryStructureService {
    */
   async assignComponents(structureId, components) {
     // Clear existing
-    await query(`DELETE FROM salary_structure_components WHERE salary_structure_id = $1`, [structureId]);
+    await query(`DELETE FROM salary_structure_components WHERE salary_structure_id = ?`, [structureId]);
 
     // Insert new
     for (const comp of components) {
       await query(
         `INSERT INTO salary_structure_components (salary_structure_id, salary_component_id, amount, percentage)
-         VALUES ($1, $2, $3, $4)`,
+         VALUES (?, ?, ?, ?)`,
         [structureId, comp.component_id, comp.amount || 0, comp.percentage || null]
       );
     }
   }
 
-  // ─── Predefined Templates ─────────────────────────────────────────────────
+  // Predefined Templates
 
   /**
    * Seed predefined salary structure templates for security agencies.
@@ -272,7 +267,7 @@ class SalaryStructureService {
     for (const t of templates) {
       // Skip if already exists
       const exists = await query(
-        `SELECT id FROM salary_structures WHERE name = $1`,
+        `SELECT id FROM salary_structures WHERE name = ?`,
         [t.name]
       );
       if (exists.rows.length > 0) continue;
@@ -287,7 +282,7 @@ class SalaryStructureService {
     return { created, message: `${created} templates seeded` };
   }
 
-  // ─── Employee Assignment ───────────────────────────────────────────────────
+  // Employee Assignment
 
   /**
    * Assign a salary structure to an employee.
@@ -297,7 +292,7 @@ class SalaryStructureService {
     if (!structure) throw new Error('Salary structure not found');
 
     await query(
-      `UPDATE employees SET salary_structure_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+      `UPDATE employees SET salary_structure_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [structureId, employeeId]
     );
     return { success: true, message: `Structure "${structure.name}" assigned to employee #${employeeId}` };
@@ -313,7 +308,7 @@ class SalaryStructureService {
     let assigned = 0;
     for (const empId of employeeIds) {
       await query(
-        `UPDATE employees SET salary_structure_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND is_active = 1`,
+        `UPDATE employees SET salary_structure_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_active = 1`,
         [structureId, empId]
       );
       assigned++;
@@ -328,14 +323,14 @@ class SalaryStructureService {
     const result = await query(
       `SELECT id, employee_id, full_name, designation, date_of_joining
        FROM employees 
-       WHERE salary_structure_id = $1 AND is_active = 1
+       WHERE salary_structure_id = ? AND is_active = 1
        ORDER BY full_name`,
       [structureId]
     );
     return result.rows;
   }
 
-  // ─── Private Helpers ──────────────────────────────────────────────────────
+  // Private Helpers
 
   _calculateCTC(baseSalary, da, hra, other, pfPct) {
     const gross = add(baseSalary, da, hra, other);

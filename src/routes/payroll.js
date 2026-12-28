@@ -1,123 +1,25 @@
 const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
-const Decimal = require('decimal.js');
-const { query } = require('../database/connection');
+const { query, withTransaction } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validators');
 const { generatePayslipPDF } = require('../utils/payslipGenerator');
 const { saveStatement } = require('../utils/statementSaver');
 const { logError } = require('../utils/errorLogger');
+const { logAudit } = require('../middleware/audit');
+const { projectEmployeePii } = require('../utils/fieldEncryption');
+const { calculatePayrollForEmployee, parsePayrollMonth } = require('../services/payroll/payrollCalculator');
 
 router.use(authMiddleware);
 router.use(requirePermission('manage_payroll'));
 
+// Thin wrapper delegating all payroll math to the single canonical calculator.
 async function calculatePayroll(employee_id, payroll_month, manual_days_worked) {
-  // Get employee with salary structure
-  const empResult = await query(
-    `SELECT e.*, ss.base_salary, ss.dearness_allowance, ss.house_rent_allowance, 
-      ss.other_allowances, ss.pf_percentage, ss.esi_applicable
-     FROM employees e
-     LEFT JOIN salary_structures ss ON e.salary_structure_id = ss.id
-     WHERE e.id = $1 AND e.is_active = 1`,
-    [employee_id]
-  );
-
-  if (empResult.rows.length === 0) throw new Error(`Employee ${employee_id} not found or inactive`);
-  const emp = empResult.rows[0];
-  if (!emp.base_salary) throw new Error(`No salary structure assigned to employee ${emp.full_name}`);
-
-  // Manual payroll days entry logic
-  const monthStart = payroll_month;
-  const [year, month] = payroll_month.split('-');
-  const daysInMonth = new Date(parseInt(year), parseInt(month), 0).getDate();
-
-  const effectiveDays = manual_days_worked;
-  const absentDays = Math.max(0, daysInMonth - effectiveDays);
-  const leaveDays = 0; // Not tracked automatically anymore
-
-  // Fetch unsettled ledger entries
-  const ledgerResult = await query(
-    `SELECT * FROM employee_ledger WHERE employee_id = $1 AND payroll_id IS NULL`,
-    [employee_id]
-  );
-  const adjustments = ledgerResult.rows;
-
-  // Calculate salary using Decimal.js for precision
-  const D = (v) => new Decimal(v || 0);
-  const ratio = effectiveDays / daysInMonth;
-  const baseSalary = D(emp.base_salary).times(ratio).toDecimalPlaces(2);
-  const da = D(emp.dearness_allowance).times(ratio).toDecimalPlaces(2);
-  const hra = D(emp.house_rent_allowance).times(ratio).toDecimalPlaces(2);
-  // Custom adjustments
-  let customAdditions = D(0);
-  let customDeductions = D(0);
-  for (const adj of adjustments) {
-    if (adj.type === 'addition') customAdditions = customAdditions.plus(adj.amount);
-    if (adj.type === 'deduction') customDeductions = customDeductions.plus(adj.amount);
-  }
-
-  const otherAllow = D(emp.other_allowances).times(ratio).plus(customAdditions).toDecimalPlaces(2);
-  const grossSalary = baseSalary.plus(da).plus(hra).plus(otherAllow).toDecimalPlaces(2);
-  
-  // PF deduction on base salary (as per Indian standards), not gross
-  const pfDeduction = baseSalary.times(D(emp.pf_percentage || 12)).dividedBy(100).toDecimalPlaces(2);
-  const esiDeduction = emp.esi_applicable ? grossSalary.times(0.75).dividedBy(100).toDecimalPlaces(2) : D(0);
-  
-  // Basic Indian Income Tax Calculation (New Regime FY 2025-26+)
-  // Apply ₹75,000 standard deduction before tax calculation
-  const standardDeduction = D(75000);
-  const annualizedGross = grossSalary.times(12).minus(standardDeduction);
-  const taxableIncome = annualizedGross.greaterThan(0) ? annualizedGross : D(0);
-  let annualTax = D(0);
-  if (taxableIncome.greaterThan(2400000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(2400000).times(0.3)).plus(300000);
-  } else if (taxableIncome.greaterThan(2000000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(2000000).times(0.25)).plus(200000);
-  } else if (taxableIncome.greaterThan(1600000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(1600000).times(0.2)).plus(120000);
-  } else if (taxableIncome.greaterThan(1200000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(1200000).times(0.15)).plus(60000);
-  } else if (taxableIncome.greaterThan(800000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(800000).times(0.1)).plus(20000);
-  } else if (taxableIncome.greaterThan(400000)) {
-    annualTax = annualTax.plus(taxableIncome.minus(400000).times(0.05));
-  }
-  // Section 87A Rebate: if taxable income is <= 1,200,000 under new regime, tax is 0
-  if (taxableIncome.lessThanOrEqualTo(1200000)) {
-    annualTax = D(0);
-  } else {
-    // 4% Health & Education Cess
-    annualTax = annualTax.times(1.04);
-  }
-  const taxDeduction = annualTax.dividedBy(12).toDecimalPlaces(2);
-
-  const totalDeductions = pfDeduction.plus(esiDeduction).plus(taxDeduction).plus(customDeductions).toDecimalPlaces(2);
-  const netSalary = grossSalary.minus(totalDeductions).toDecimalPlaces(2);
-
-  if (netSalary.lessThan(0)) {
-    throw new Error(`Deductions (₹${totalDeductions.toString()}) exceed Gross Salary (₹${grossSalary.toString()}). Cannot process a negative net pay.`);
-  }
-
+  const { breakdown } = await calculatePayrollForEmployee(employee_id, payroll_month, manual_days_worked);
   return {
-    employee_id,
-    payroll_month: `${monthStart}`,
-    days_in_month: daysInMonth,
-    days_worked: effectiveDays,
-    days_absent: absentDays,
-    days_leave: leaveDays,
-    base_salary: parseFloat(baseSalary.toString()),
-    da_amount: parseFloat(da.toString()),
-    hra_amount: parseFloat(hra.toString()),
-    other_allowances: parseFloat(otherAllow.toString()),
-    gross_salary: parseFloat(grossSalary.toString()),
-    pf_deduction: parseFloat(pfDeduction.toString()),
-    esi_deduction: parseFloat(esiDeduction.toString()),
-    tax_deduction: parseFloat(taxDeduction.toString()),
-    other_deductions: parseFloat(customDeductions.toString()),
-    total_deductions: parseFloat(totalDeductions.toString()),
-    net_salary: parseFloat(netSalary.toString()),
-    adjustments: JSON.stringify(adjustments),
+    ...breakdown,
+    payroll_month: breakdown.payroll_month_date,
   };
 }
 
@@ -129,12 +31,12 @@ router.get('/', async (req, res) => {
     let params = [];
     let pc = 1;
 
-    if (employee_id) { conditions.push(`p.employee_id = $${pc}`); params.push(employee_id); pc++; }
-    if (month) { conditions.push(`strftime('%Y-%m', p.payroll_month) = $${pc}`); params.push(month); pc++; }
-    if (status) { conditions.push(`p.payment_status = $${pc}`); params.push(status); pc++; }
+    if (employee_id) { conditions.push('p.employee_id = ?'); params.push(employee_id); }
+    if (month) { conditions.push("DATE_FORMAT(p.payroll_month, '%Y-%m') = ?"); params.push(month); }
+    if (status) { conditions.push('p.payment_status = ?'); params.push(status); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
 
     const result = await query(
       `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id, e.designation,
@@ -143,8 +45,8 @@ router.get('/', async (req, res) => {
        JOIN employees e ON p.employee_id = e.id
        ${where}
        ORDER BY p.payroll_month DESC, e.full_name ASC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     const countResult = await query(`SELECT COUNT(*) AS count FROM payroll p ${where}`, params);
@@ -152,20 +54,14 @@ router.get('/', async (req, res) => {
     const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
     if (canReveal && result.rows.length > 0) {
       logger.warn(`AUDIT: User ${req.user.userId} (${req.user.role}) revealed Bank PII in Payroll list.`);
+      await logAudit(req, 'payroll', null, 'view', `Revealed employee PII in payroll list (${result.rows.length} rows)`);
     }
 
-    const maskedRows = result.rows.map(row => {
-      if (!canReveal) {
-        if (row.bank_account_number && row.bank_account_number.length >= 4) {
-          row.bank_account_number = 'XXXXX' + row.bank_account_number.slice(-4);
-        }
-      }
-      return row;
-    });
+    const projectedRows = result.rows.map((row) => projectEmployeePii(row, { reveal: canReveal }));
 
     res.json({
       success: true,
-      data: maskedRows,
+      data: projectedRows,
       pagination: { total: parseInt(countResult.rows[0].count), page: parseInt(page), limit: parseInt(limit) }
     });
   } catch (error) {
@@ -178,9 +74,15 @@ router.get('/', async (req, res) => {
 // POST /api/payroll/calculate
 router.post('/calculate', validate(schemas.generatePayroll), async (req, res) => {
   try {
-    const { entries, month } = req.body; // entries: [{ employee_id, days_worked }]
+    const { entries, month } = req.body;
     if (!month) {
-      return res.status(400).json({ success: false, message: 'Month is required (YYYY-MM-01 format)' });
+      return res.status(400).json({ success: false, message: 'Month is required (YYYY-MM or YYYY-MM-01 format)' });
+    }
+    let period;
+    try {
+      period = parsePayrollMonth(month);
+    } catch (e) {
+      return res.status(400).json({ success: false, message: e.message });
     }
 
     const results = [];
@@ -189,43 +91,42 @@ router.post('/calculate', validate(schemas.generatePayroll), async (req, res) =>
     for (const entry of entries) {
       const { employee_id: empId, days_worked } = entry;
       try {
-        // Check if payroll already exists
-        const existing = await query(
-          "SELECT id, payment_status FROM payroll WHERE employee_id = $1 AND strftime('%Y-%m', payroll_month) = $2",
-          [empId, month.substring(0, 7)]
-        );
-        if (existing.rows.length > 0) {
-          if (existing.rows[0].payment_status === 'paid') {
-            errors.push({ employee_id: empId, error: 'Payroll already paid and locked for this month' });
-            continue;
-          } else {
-            // Recalculate: delete the pending payroll
-            await query("UPDATE employee_ledger SET payroll_id = NULL WHERE payroll_id = $1", [existing.rows[0].id]);
-            await query("DELETE FROM payroll WHERE id = $1", [existing.rows[0].id]);
-          }
-        }
+        const data = await calculatePayroll(empId, period.monthStart, days_worked);
 
-        const data = await calculatePayroll(empId, month, days_worked);
-        const inserted = await query(
-          `INSERT INTO payroll (employee_id, payroll_month, days_in_month, days_worked, days_absent, days_leave,
-            base_salary, da_amount, hra_amount, other_allowances, gross_salary, pf_deduction, esi_deduction,
-            tax_deduction, other_deductions, total_deductions, net_salary, created_by, adjustments)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
-          [data.employee_id, data.payroll_month, data.days_in_month, data.days_worked, data.days_absent,
-            data.days_leave, data.base_salary, data.da_amount, data.hra_amount, data.other_allowances,
-            data.gross_salary, data.pf_deduction, data.esi_deduction, data.tax_deduction, data.other_deductions,
-            data.total_deductions, data.net_salary, req.user.userId, data.adjustments]
-        );
-        
-        // Mark ledger entries as settled
-        if (data.adjustments && JSON.parse(data.adjustments).length > 0) {
-          await query(
-            `UPDATE employee_ledger SET payroll_id = $1 WHERE employee_id = $2 AND payroll_id IS NULL`,
-            [inserted.rows[0].id, empId]
+        const createdRow = await withTransaction(async (tx) => {
+          const existing = await tx.query(
+            "SELECT id, payment_status FROM payroll WHERE employee_id = ? AND DATE_FORMAT(payroll_month, '%Y-%m') = ? FOR UPDATE",
+            [empId, period.ym]
           );
-        }
-        
-        results.push(inserted.rows[0]);
+          if (existing.rows.length > 0) {
+            if (existing.rows[0].payment_status === 'paid') {
+              throw Object.assign(new Error('Payroll already paid and locked for this month'), { statusCode: 409 });
+            }
+            await tx.query('UPDATE employee_ledger SET payroll_id = NULL WHERE payroll_id = ?', [existing.rows[0].id]);
+            await tx.query('DELETE FROM payroll WHERE id = ?', [existing.rows[0].id]);
+          }
+
+          const inserted = await tx.query(
+            `INSERT INTO payroll (employee_id, payroll_month, days_in_month, days_worked, days_absent, days_leave,
+              base_salary, da_amount, hra_amount, other_allowances, gross_salary, pf_deduction, esi_deduction,
+              tax_deduction, other_deductions, total_deductions, net_salary, created_by, adjustments)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [data.employee_id, data.payroll_month, data.days_in_month, data.days_worked, data.days_absent,
+              data.days_leave, data.base_salary, data.da_amount, data.hra_amount, data.other_allowances,
+              data.gross_salary, data.pf_deduction, data.esi_deduction, data.tax_deduction, data.other_deductions,
+              data.total_deductions, data.net_salary, req.user.userId, data.adjustments]
+          );
+          if (data.adjustments && JSON.parse(data.adjustments).length > 0) {
+            await tx.query(
+              'UPDATE employee_ledger SET payroll_id = ? WHERE employee_id = ? AND payroll_id IS NULL',
+              [inserted.insertId, empId]
+            );
+          }
+          const createdRes = await tx.query('SELECT * FROM payroll WHERE id = ?', [inserted.insertId]);
+          return createdRes.rows[0];
+        });
+
+        results.push(createdRow);
       } catch (err) {
     logError(err, typeof req !== 'undefined' ? req : {}, { feature: 'payroll' });
         errors.push({ employee_id: empId, error: err.message });
@@ -234,7 +135,7 @@ router.post('/calculate', validate(schemas.generatePayroll), async (req, res) =>
 
     // Auto-save payroll statements for each processed employee
     for (const payroll of results) {
-      const empRes = await query('SELECT full_name, employee_id as emp_id FROM employees WHERE id = $1', [payroll.employee_id]);
+      const empRes = await query('SELECT full_name, employee_id as emp_id FROM employees WHERE id = ?', [payroll.employee_id]);
       const empName = empRes.rows.length > 0 ? empRes.rows[0].full_name : `Employee #${payroll.employee_id}`;
       const monthStr = new Date(payroll.payroll_month).toLocaleString('default', { month: 'short', year: 'numeric' });
 
@@ -267,26 +168,91 @@ router.post('/calculate', validate(schemas.generatePayroll), async (req, res) =>
   }
 });
 
+// PUT /api/payroll/:id/approve
+router.put('/:id/approve', async (req, res) => {
+  try {
+    const payroll = await withTransaction(async (tx) => {
+      const existing = await tx.query(
+        'SELECT id, payment_status FROM payroll WHERE id = ? FOR UPDATE',
+        [req.params.id]
+      );
+      if (existing.rows.length === 0) {
+        throw Object.assign(new Error('Payroll record not found'), { statusCode: 404 });
+      }
+      const status = existing.rows[0].payment_status;
+      if (status !== 'pending') {
+        throw Object.assign(
+          new Error(`Only pending payroll records can be approved (current status: ${status})`),
+          { statusCode: 409 }
+        );
+      }
+      const upd = await tx.query(
+        `UPDATE payroll SET payment_status='approved', updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND payment_status='pending'`,
+        [req.params.id]
+      );
+      if (upd.rowCount === 0) {
+        throw Object.assign(new Error('Payroll record state changed concurrently'), { statusCode: 409 });
+      }
+      const updated = await tx.query(
+        `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
+         FROM payroll p JOIN employees e ON p.employee_id = e.id
+         WHERE p.id = ?`,
+        [req.params.id]
+      );
+      return updated.rows[0];
+    });
+
+    await logAudit(req, 'payroll', req.params.id, 'update', `Approved payroll #${req.params.id}`);
+    res.json({ success: true, data: payroll, message: 'Payroll approved' });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'payroll' });
+    res.status(500).json({ success: false, message: 'Failed to approve payroll' });
+  }
+});
+
 // PUT /api/payroll/:id/mark-paid
 router.put('/:id/mark-paid', async (req, res) => {
   try {
-    const { payment_date, payment_method, transaction_reference } = req.body;
-    const result = await query(
-      `UPDATE payroll SET payment_status='paid', payment_date=$1, payment_method=$2, 
-        transaction_reference=$3, updated_at=CURRENT_TIMESTAMP
-       WHERE id=$4`,
-      [payment_date || new Date().toISOString().split('T')[0], payment_method, transaction_reference, req.params.id]
-    );
-    if (result.rowCount === 0) {
-      return res.status(404).json({ success: false, message: 'Payroll record not found' });
-    }
-    const updated = await query(
-      `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
-       FROM payroll p JOIN employees e ON p.employee_id = e.id
-       WHERE p.id = $1`,
-      [req.params.id]
-    );
-    const payroll = updated.rows[0];
+    const { payment_date, payment_method, transaction_reference } = req.body || {};
+    const payroll = await withTransaction(async (tx) => {
+      const existing = await tx.query(
+        'SELECT id, payment_status FROM payroll WHERE id = ? FOR UPDATE',
+        [req.params.id]
+      );
+      if (existing.rows.length === 0) {
+        throw Object.assign(new Error('Payroll record not found'), { statusCode: 404 });
+      }
+      const status = existing.rows[0].payment_status;
+      if (status !== 'approved') {
+        throw Object.assign(
+          new Error(`Payroll must be approved before marking as paid (current status: ${status})`),
+          { statusCode: 409 }
+        );
+      }
+
+      const upd = await tx.query(
+        `UPDATE payroll SET payment_status='paid', payment_date=?, payment_method=?,
+          transaction_reference=?, updated_at=CURRENT_TIMESTAMP
+         WHERE id=? AND payment_status='approved'`,
+        [payment_date || new Date().toISOString().split('T')[0], payment_method || null, transaction_reference || null, req.params.id]
+      );
+      if (upd.rowCount === 0) {
+        throw Object.assign(new Error('Payroll record state changed concurrently'), { statusCode: 409 });
+      }
+      const updated = await tx.query(
+        `SELECT p.*, e.full_name as employee_name, e.employee_id as emp_id
+         FROM payroll p JOIN employees e ON p.employee_id = e.id
+         WHERE p.id = ?`,
+        [req.params.id]
+      );
+      return updated.rows[0];
+    });
+
+    await logAudit(req, 'payroll', req.params.id, 'update', `Marked payroll #${req.params.id} as paid`);
     const monthStr = new Date(payroll.payroll_month).toLocaleString('default', { month: 'short', year: 'numeric' });
 
     // Auto-save payroll payment statement
@@ -307,6 +273,9 @@ router.put('/:id/mark-paid', async (req, res) => {
 
     res.json({ success: true, data: payroll, message: 'Payroll marked as paid' });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'payroll' });
     res.status(500).json({ success: false, message: 'Failed to update payroll status' });
   }
@@ -345,7 +314,7 @@ router.get('/:id/pdf', async (req, res) => {
        FROM payroll p
        JOIN employees e ON p.employee_id = e.id
        LEFT JOIN clients c ON e.assigned_client_id = c.id
-       WHERE p.id = $1`,
+       WHERE p.id = ?`,
       [req.params.id]
     );
 
@@ -354,15 +323,21 @@ router.get('/:id/pdf', async (req, res) => {
     }
 
     const payroll = result.rows[0];
+    const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
+    if (canReveal) {
+      logger.warn(`AUDIT: User ${req.user.userId} (${req.user.role}) revealed PII on payslip PDF for payroll #${payroll.id}.`);
+      await logAudit(req, 'payroll', payroll.id, 'view', `Revealed employee PII on payslip PDF #${payroll.id}`);
+    }
+    const projected = projectEmployeePii(payroll, { reveal: canReveal });
     const employee = {
-      full_name: payroll.full_name,
-      employee_id: payroll.emp_id,
-      designation: payroll.designation,
-      aadhar_number: payroll.aadhar_number,
-      pan_number: payroll.pan_number,
-      bank_account_number: payroll.bank_account_number,
-      bank_ifsc_code: payroll.bank_ifsc_code,
-      bank_name: payroll.bank_name
+      full_name: projected.full_name,
+      employee_id: projected.emp_id,
+      designation: projected.designation,
+      aadhar_number: projected.aadhar_number,
+      pan_number: projected.pan_number,
+      bank_account_number: projected.bank_account_number,
+      bank_ifsc_code: projected.bank_ifsc_code,
+      bank_name: projected.bank_name
     };
     const client = payroll.client_name ? { name: payroll.client_name } : null;
 

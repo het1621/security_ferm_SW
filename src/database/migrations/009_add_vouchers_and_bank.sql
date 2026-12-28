@@ -4,14 +4,14 @@
 
 -- 1. BANK ACCOUNTS — Track multiple bank/cash accounts
 CREATE TABLE IF NOT EXISTS bank_accounts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     account_name VARCHAR(255) NOT NULL,
     account_type VARCHAR(20) NOT NULL CHECK (account_type IN ('bank', 'cash')),
     account_number VARCHAR(50),
     bank_name VARCHAR(255),
     ifsc_code VARCHAR(20),
     branch VARCHAR(255),
-    opening_balance REAL DEFAULT 0,
+    opening_balance DOUBLE DEFAULT 0,
     opening_balance_date DATE,
     is_active INTEGER DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS bank_accounts (
 
 -- 2. VOUCHER COUNTERS — Auto-numbering per type per financial year
 CREATE TABLE IF NOT EXISTS voucher_counters (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     voucher_type VARCHAR(20) NOT NULL,
     financial_year VARCHAR(10) NOT NULL,
     last_number INTEGER DEFAULT 0,
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS voucher_counters (
 
 -- 3. VOUCHERS — Universal transaction recording
 CREATE TABLE IF NOT EXISTS vouchers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     voucher_number VARCHAR(50) UNIQUE NOT NULL,
     voucher_type VARCHAR(20) NOT NULL CHECK (voucher_type IN (
         'cash_payment', 'cash_receipt',
@@ -37,10 +37,10 @@ CREATE TABLE IF NOT EXISTS vouchers (
         'journal', 'contra',
         'debit_note', 'credit_note'
     )),
-    voucher_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    voucher_date DATE NOT NULL DEFAULT (CURDATE()),
 
     -- Financial
-    amount REAL NOT NULL CHECK (amount > 0),
+    amount DOUBLE NOT NULL CHECK (amount > 0),
 
     -- Accounts
     debit_account_id INT REFERENCES bank_accounts(id),
@@ -76,23 +76,23 @@ CREATE TABLE IF NOT EXISTS vouchers (
 );
 
 -- Indexes for fast queries
-CREATE INDEX IF NOT EXISTS idx_vouchers_type ON vouchers(voucher_type);
-CREATE INDEX IF NOT EXISTS idx_vouchers_date ON vouchers(voucher_date);
-CREATE INDEX IF NOT EXISTS idx_vouchers_status ON vouchers(status);
-CREATE INDEX IF NOT EXISTS idx_vouchers_party ON vouchers(party_type, party_id);
-CREATE INDEX IF NOT EXISTS idx_vouchers_debit_account ON vouchers(debit_account_id);
-CREATE INDEX IF NOT EXISTS idx_vouchers_credit_account ON vouchers(credit_account_id);
-CREATE INDEX IF NOT EXISTS idx_vouchers_reference ON vouchers(reference_type, reference_id);
+CREATE INDEX idx_vouchers_type ON vouchers(voucher_type);
+CREATE INDEX idx_vouchers_date ON vouchers(voucher_date);
+CREATE INDEX idx_vouchers_status ON vouchers(status);
+CREATE INDEX idx_vouchers_party ON vouchers(party_type, party_id);
+CREATE INDEX idx_vouchers_debit_account ON vouchers(debit_account_id);
+CREATE INDEX idx_vouchers_credit_account ON vouchers(credit_account_id);
+CREATE INDEX idx_vouchers_reference ON vouchers(reference_type, reference_id);
 
 -- 4. BANK RECONCILIATION entries
 CREATE TABLE IF NOT EXISTS bank_reconciliation (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     bank_account_id INT NOT NULL REFERENCES bank_accounts(id),
     voucher_id INT REFERENCES vouchers(id),
     reconciliation_date DATE,
     bank_statement_date DATE,
     bank_statement_ref VARCHAR(100),
-    bank_amount REAL,
+    bank_amount DOUBLE,
     is_reconciled INTEGER DEFAULT 0,
     reconciled_at TIMESTAMP,
     reconciled_by INT REFERENCES users(id),
@@ -100,10 +100,10 @@ CREATE TABLE IF NOT EXISTS bank_reconciliation (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_bank_recon_account ON bank_reconciliation(bank_account_id);
-CREATE INDEX IF NOT EXISTS idx_bank_recon_voucher ON bank_reconciliation(voucher_id);
-CREATE INDEX IF NOT EXISTS idx_bank_recon_status ON bank_reconciliation(is_reconciled);
+CREATE INDEX idx_bank_recon_account ON bank_reconciliation(bank_account_id);
+CREATE INDEX idx_bank_recon_voucher ON bank_reconciliation(voucher_id);
+CREATE INDEX idx_bank_recon_status ON bank_reconciliation(is_reconciled);
 
 -- 5. Insert default Cash-in-Hand account
-INSERT OR IGNORE INTO bank_accounts (account_name, account_type, opening_balance, opening_balance_date)
-VALUES ('Cash-in-Hand', 'cash', 0, date('now'));
+INSERT IGNORE INTO bank_accounts (account_name, account_type, opening_balance, opening_balance_date)
+VALUES ('Cash-in-Hand', 'cash', 0, CURDATE());

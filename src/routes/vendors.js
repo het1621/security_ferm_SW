@@ -28,10 +28,11 @@ router.post('/', async (req, res) => {
     if (!name) return res.status(400).json({ success: false, message: 'Name is required' });
 
     const result = await query(
-      'INSERT INTO vendors (name, contact_info, payment_terms_days) VALUES ($1, $2, $3) RETURNING *',
+      'INSERT INTO vendors (name, contact_info, payment_terms_days) VALUES (?, ?, ?)',
       [name, contact_info, payment_terms_days || 0]
     );
-    res.status(201).json({ success: true, data: result.rows[0], message: 'Vendor created successfully' });
+    const created = await query('SELECT * FROM vendors WHERE id = ?', [result.insertId]);
+    res.status(201).json({ success: true, data: created.rows[0], message: 'Vendor created successfully' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'vendors' });
     logger.error('Create vendor error:', error);
@@ -43,12 +44,12 @@ router.put('/:id', async (req, res) => {
   try {
     const { name, contact_info, is_active, payment_terms_days } = req.body;
     const result = await query(
-      'UPDATE vendors SET name=$1, contact_info=$2, is_active=$3, payment_terms_days=$4, updated_at=CURRENT_TIMESTAMP WHERE id=$5',
+      'UPDATE vendors SET name=?, contact_info=?, is_active=?, payment_terms_days=?, updated_at=CURRENT_TIMESTAMP WHERE id=?',
       [name, contact_info, is_active !== undefined ? is_active : 1, payment_terms_days || 0, req.params.id]
     );
     if (result.rowCount === 0) return res.status(404).json({ success: false, message: 'Vendor not found' });
     
-    const updated = await query('SELECT * FROM vendors WHERE id=$1', [req.params.id]);
+    const updated = await query('SELECT * FROM vendors WHERE id=?', [req.params.id]);
     res.json({ success: true, data: updated.rows[0], message: 'Vendor updated successfully' });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'vendors' });
@@ -62,7 +63,7 @@ router.get('/:id/statement', async (req, res) => {
     const vendorId = req.params.id;
 
     // Fetch vendor details
-    const vendorRes = await query('SELECT * FROM vendors WHERE id = $1', [vendorId]);
+    const vendorRes = await query('SELECT * FROM vendors WHERE id = ?', [vendorId]);
     if (vendorRes.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
@@ -71,7 +72,7 @@ router.get('/:id/statement', async (req, res) => {
     // Fetch expenses linked to this vendor
     const expensesRes = await query(`
       SELECT * FROM expenses 
-      WHERE vendor_id = $1 
+      WHERE vendor_id = ? 
       ORDER BY expense_date DESC, created_at DESC
     `, [vendorId]);
 
@@ -95,7 +96,7 @@ router.get('/:id/statement', async (req, res) => {
       SELECT vp.*, e.description as expense_description, e.expense_date
       FROM vendor_payments vp
       LEFT JOIN expenses e ON vp.expense_id = e.id
-      WHERE vp.vendor_id = $1
+      WHERE vp.vendor_id = ?
       ORDER BY vp.payment_date DESC, vp.created_at DESC
     `, [vendorId]);
 

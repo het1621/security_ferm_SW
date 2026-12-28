@@ -17,11 +17,9 @@ export const AuthProvider = ({ children }) => {
           localStorage.setItem('user', JSON.stringify(response.data));
           setError(null);
         }
-      } catch (error) {
+      } catch {
         console.debug('Session expired or not logged in');
         localStorage.removeItem('user');
-        localStorage.removeItem('token');
-        localStorage.removeItem('refreshToken');
       }
       setLoading(false);
     };
@@ -37,7 +35,7 @@ export const AuthProvider = ({ children }) => {
     return () => window.removeEventListener('auth-error', handleAuthError);
   }, []);
 
-  const login = async (email, password) => {
+  const login = async (email, password, companySlug = '') => {
     try {
       const cleanEmail = email ? email.trim().toLowerCase() : '';
       if (!cleanEmail || !password) {
@@ -52,15 +50,15 @@ export const AuthProvider = ({ children }) => {
         };
       }
 
-      const response = await api.post('/auth/login', { email: cleanEmail, password });
+      const payload = { email: cleanEmail, password };
+      if (companySlug && companySlug.trim()) {
+        payload.company_slug = companySlug.trim().toLowerCase();
+      }
+      const response = await api.post('/auth/login', payload);
       
-      // Handle success
+      // Access and refresh tokens remain strictly in HttpOnly cookies.
       if (response.success || response.data) {
         const userData = response.data;
-        localStorage.setItem('token', userData.token);
-        if (userData.refreshToken) {
-          localStorage.setItem('refreshToken', userData.refreshToken);
-        }
         localStorage.setItem('user', JSON.stringify(userData.user));
         setUser(userData.user);
         setError(null);
@@ -81,13 +79,10 @@ export const AuthProvider = ({ children }) => {
 
   const logout = async () => {
     try {
-      const storedRefreshToken = localStorage.getItem('refreshToken');
-      await api.post('/auth/logout', { refreshToken: storedRefreshToken });
+      await api.post('/auth/logout');
     } catch (e) {
       console.warn('Logout request failed, clearing local data:', e);
     } finally {
-      localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
       setUser(null);
       setError(null);
@@ -101,4 +96,5 @@ export const AuthProvider = ({ children }) => {
   );
 };
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => useContext(AuthContext);

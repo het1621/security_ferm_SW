@@ -22,12 +22,13 @@ const { logError, ERROR_SEVERITY, ERROR_CATEGORY } = require('../utils/errorLogg
 const router = express.Router();
 const Joi = require('joi');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
+const { logAudit } = require('../middleware/audit');
 const salarySlipService = require('../services/payroll/salarySlipService');
 
 router.use(authMiddleware);
 router.use(requirePermission('manage_payroll'));
 
-// ─── Generate ────────────────────────────────────────────────────────────────
+// Generate
 
 router.post('/generate', async (req, res) => {
   try {
@@ -49,7 +50,7 @@ router.post('/generate', async (req, res) => {
     if (error) return res.status(400).json({ success: false, message: error.details[0].message });
 
     const result = await salarySlipService.generate(
-      value.employee_id, value.payroll_month, value.days_worked, req.user.id
+      value.employee_id, value.payroll_month, value.days_worked, req.user.userId
     );
     logger.info(`✅ Salary slip generated: Employee #${value.employee_id}, Month ${value.payroll_month}`);
     res.status(201).json({ success: true, data: result });
@@ -76,7 +77,7 @@ router.post('/batch-generate', async (req, res) => {
     const { error, value } = schema.validate(req.body);
     if (error) return res.status(400).json({ success: false, message: error.details[0].message });
 
-    const result = await salarySlipService.batchGenerate(value.payroll_month, req.user.id);
+    const result = await salarySlipService.batchGenerate(value.payroll_month, req.user.userId);
     logger.info(`✅ Batch salary slips: ${result.generated} generated, ${result.skipped} skipped, ${result.errors} errors`);
     res.status(201).json({ success: true, data: result });
   } catch (err) {
@@ -92,7 +93,7 @@ router.post('/batch-generate', async (req, res) => {
   }
 });
 
-// ─── List & Get ──────────────────────────────────────────────────────────────
+// List & Get
 
 router.get('/', async (req, res) => {
   try {
@@ -113,8 +114,13 @@ router.get('/', async (req, res) => {
 
 router.get('/:id', async (req, res) => {
   try {
-    const result = await salarySlipService.findById(parseInt(req.params.id));
+    const slipId = parseInt(req.params.id, 10);
+    const canReveal = req.query.reveal === 'true' && (req.user.role === 'admin' || req.user.role === 'accountant');
+    const result = await salarySlipService.findById(slipId, { revealPii: canReveal });
     if (!result) return res.status(404).json({ success: false, message: 'Salary slip not found' });
+    if (canReveal) {
+      await logAudit(req, 'salary_slips', slipId, 'view', `Revealed employee PII on salary slip #${slipId}`);
+    }
     res.json({ success: true, data: result });
   } catch (err) {
     logError({
@@ -129,7 +135,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// ─── Approval Workflow ──────────────────────────────────────────────────────
+// Approval Workflow
 
 router.post('/:id/submit', async (req, res) => {
   try {
@@ -151,7 +157,7 @@ router.post('/:id/submit', async (req, res) => {
 
 router.post('/:id/approve', async (req, res) => {
   try {
-    const result = await salarySlipService.approve(parseInt(req.params.id), req.user.id);
+    const result = await salarySlipService.approve(parseInt(req.params.id), req.user.userId);
     logger.info(`✅ Salary slip #${req.params.id} approved by ${req.user.userId}`);
     res.json({ success: true, data: result });
   } catch (err) {
@@ -175,7 +181,7 @@ router.post('/bulk-approve', async (req, res) => {
     const { error, value } = schema.validate(req.body);
     if (error) return res.status(400).json({ success: false, message: error.details[0].message });
 
-    const result = await salarySlipService.bulkApprove(value.payroll_month, req.user.id);
+    const result = await salarySlipService.bulkApprove(value.payroll_month, req.user.userId);
     logger.info(`✅ Bulk approved ${result.approved} slips for ${value.payroll_month}`);
     res.json({ success: true, data: result });
   } catch (err) {

@@ -29,7 +29,7 @@ const { sendEmail } = require('../utils/email');
 router.use(authMiddleware);
 router.use(requirePermission('manage_invoices'));
 
-// ─── Validation Schemas ──────────────────────────────────────────────────────
+// Validation Schemas
 
 const createSchema = Joi.object({
   client_id: Joi.number().integer().positive().required(),
@@ -60,7 +60,7 @@ const updateSchema = Joi.object({
   invoice_notes: Joi.string().max(1000).allow(null, ''),
 }).min(1);
 
-// ─── POST /api/recurring-invoices — Create ───────────────────────────────────
+// POST /api/recurring-invoices — Create
 
 router.post('/', async (req, res) => {
   try {
@@ -73,14 +73,14 @@ router.post('/', async (req, res) => {
     // Auto-fetch monthly_rate from client if not provided
     if (!value.monthly_rate) {
       const { query } = require('../database/connection');
-      const clientRow = await query('SELECT monthly_rate FROM clients WHERE id = $1 AND is_active = 1', [value.client_id]);
+      const clientRow = await query('SELECT monthly_rate FROM clients WHERE id = ? AND is_active = 1', [value.client_id]);
       if (clientRow.rows.length === 0) {
         return res.status(404).json({ success: false, message: 'Client not found or inactive' });
       }
       value.monthly_rate = parseFloat(clientRow.rows[0].monthly_rate);
     }
 
-    const result = await recurringInvoiceService.create(value, req.user.id);
+    const result = await recurringInvoiceService.create(value, req.user.userId);
 
     logger.info(`✅ Recurring invoice created: ID ${result.id} for client ${result.client_name}`);
     res.status(201).json({ success: true, data: result });
@@ -97,7 +97,7 @@ router.post('/', async (req, res) => {
   }
 });
 
-// ─── GET /api/recurring-invoices — List All ──────────────────────────────────
+// GET /api/recurring-invoices — List All
 
 router.get('/', async (req, res) => {
   try {
@@ -117,7 +117,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// ─── GET /api/recurring-invoices/stats — Dashboard Stats ─────────────────────
+// GET /api/recurring-invoices/stats — Dashboard Stats
 
 router.get('/stats', async (req, res) => {
   try {
@@ -136,7 +136,7 @@ router.get('/stats', async (req, res) => {
   }
 });
 
-// ─── GET /api/recurring-invoices/:id — Get Single ────────────────────────────
+// GET /api/recurring-invoices/:id — Get Single
 
 router.get('/:id', async (req, res) => {
   try {
@@ -156,7 +156,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// ─── PUT /api/recurring-invoices/:id — Update ────────────────────────────────
+// PUT /api/recurring-invoices/:id — Update
 
 router.put('/:id', async (req, res) => {
   try {
@@ -180,7 +180,7 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-// ─── DELETE /api/recurring-invoices/:id — Cancel ─────────────────────────────
+// DELETE /api/recurring-invoices/:id — Cancel
 
 router.delete('/:id', async (req, res) => {
   try {
@@ -201,7 +201,7 @@ router.delete('/:id', async (req, res) => {
   }
 });
 
-// ─── POST /api/recurring-invoices/:id/pause — Pause ──────────────────────────
+// POST /api/recurring-invoices/:id/pause — Pause
 
 router.post('/:id/pause', async (req, res) => {
   try {
@@ -222,7 +222,7 @@ router.post('/:id/pause', async (req, res) => {
   }
 });
 
-// ─── POST /api/recurring-invoices/:id/resume — Resume ────────────────────────
+// POST /api/recurring-invoices/:id/resume — Resume
 
 router.post('/:id/resume', async (req, res) => {
   try {
@@ -243,16 +243,25 @@ router.post('/:id/resume', async (req, res) => {
   }
 });
 
-// ─── POST /api/recurring-invoices/:id/generate — Generate Now ────────────────
+// POST /api/recurring-invoices/:id/generate — Generate Now
 
 router.post('/:id/generate', async (req, res) => {
   try {
-    const result = await recurringInvoiceService.generateInvoice(parseInt(req.params.id));
-    logger.info(`📄 Invoice generated from recurring template: ${result.invoice_number}`);
+    const recurringId = parseInt(req.params.id, 10);
+    const snapshot = await recurringInvoiceService.findById(recurringId);
+    if (!snapshot) {
+      return res.status(404).json({ success: false, message: 'Recurring invoice not found' });
+    }
+    const expectedBillingStart = req.body?.billing_period_start || snapshot.next_invoice_date;
+    const result = await recurringInvoiceService.generateInvoice(recurringId, {
+      actorId: req.user.userId,
+      expectedBillingStart,
+    });
+    logger.info(`Invoice generated from recurring template: ${result.invoice_number}`);
 
     // Try to send email notification
     try {
-      const recurring = await recurringInvoiceService.findById(parseInt(req.params.id));
+      const recurring = await recurringInvoiceService.findById(recurringId);
       if (recurring && recurring.client_email) {
         await sendEmail({
           to: recurring.client_email,
@@ -274,12 +283,16 @@ router.post('/:id/generate', async (req, res) => {
       feature: 'recurring-invoices',
       extra: { message: 'Failed to generate invoice:' }
     });
-    const status = err.message.includes('not found') ? 404 : 400;
-    res.status(status).json({ success: false, message: err.message });
+    const status = err.statusCode || (err.message.includes('not found') ? 404 : 400);
+    res.status(status).json({
+      success: false,
+      ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+      message: err.message,
+    });
   }
 });
 
-// ─── GET /api/recurring-invoices/:id/history — Generation History ────────────
+// GET /api/recurring-invoices/:id/history — Generation History
 
 router.get('/:id/history', async (req, res) => {
   try {

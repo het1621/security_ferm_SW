@@ -16,9 +16,7 @@ const logger = require('../../utils/logger');
 
 class FinancialReportingService {
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Cash Flow Statement
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Generate Cash Flow Statement for a period.
@@ -28,22 +26,23 @@ class FinancialReportingService {
     // Operating Activities
     const revenue = await query(
       `SELECT COALESCE(SUM(payment_received), 0) as collected
-       FROM invoices WHERE invoice_date BETWEEN $1 AND $2
+       FROM invoices WHERE invoice_date BETWEEN ? AND ?
        AND status IN ('paid', 'partially_paid')`,
       [startDate, endDate]
     );
 
     const expenses = await query(
       `SELECT COALESCE(SUM(amount), 0) as paid
-       FROM expenses WHERE expense_date BETWEEN $1 AND $2
+       FROM expenses WHERE expense_date BETWEEN ? AND ?
        AND status = 'approved'`,
       [startDate, endDate]
     );
 
     const payroll = await query(
       `SELECT COALESCE(SUM(net_salary), 0) as paid
-       FROM salary_slips WHERE DATE_FORMAT(payroll_month, '%Y-%m') >= DATE_FORMAT($1, '%Y-%m')
-         AND DATE_FORMAT(payroll_month, '%Y-%m') <= DATE_FORMAT($2, '%Y-%m')
+       FROM salary_slips
+       WHERE DATE_FORMAT(payroll_month, '%Y-%m') >= DATE_FORMAT(?, '%Y-%m')
+         AND DATE_FORMAT(payroll_month, '%Y-%m') <= DATE_FORMAT(?, '%Y-%m')
        AND status = 'paid'`,
       [startDate, endDate]
     );
@@ -51,12 +50,12 @@ class FinancialReportingService {
     // Receivables change
     const arStart = await query(
       `SELECT COALESCE(SUM(payment_due), 0) as ar FROM invoices
-       WHERE invoice_date < $1 AND status IN ('sent', 'partially_paid', 'overdue')`,
+       WHERE invoice_date < ? AND status IN ('sent', 'partially_paid', 'overdue')`,
       [startDate]
     );
     const arEnd = await query(
       `SELECT COALESCE(SUM(payment_due), 0) as ar FROM invoices
-       WHERE invoice_date <= $1 AND status IN ('sent', 'partially_paid', 'overdue')`,
+       WHERE invoice_date <= ? AND status IN ('sent', 'partially_paid', 'overdue')`,
       [endDate]
     );
     const arChange = parseFloat(arEnd.rows[0].ar) - parseFloat(arStart.rows[0].ar);
@@ -73,7 +72,7 @@ class FinancialReportingService {
     // Financing Activities (PF deposits = outflow, loans = inflow)
     const pfDeposits = await query(
       `SELECT COALESCE(SUM(total_amount), 0) as total
-       FROM pf_transactions WHERE payroll_month >= $1 AND payroll_month <= $2
+       FROM pf_transactions WHERE payroll_month >= ? AND payroll_month <= ?
        AND transaction_type = 'contribution'`,
       [startDate.substring(0, 7), endDate.substring(0, 7)]
     );
@@ -101,36 +100,36 @@ class FinancialReportingService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Variance Analysis (Budget vs Actual)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getVarianceAnalysis(budgetId) {
-    const budget = await query(`SELECT * FROM budgets WHERE id = $1`, [budgetId]);
+    const budget = await query(`SELECT * FROM budgets WHERE id = ?`, [budgetId]);
     if (budget.rows.length === 0) throw new Error('Budget not found');
     const b = budget.rows[0];
 
     const items = await query(
-      `SELECT * FROM budget_items WHERE budget_id = $1 ORDER BY item_type, category`,
+      `SELECT * FROM budget_items WHERE budget_id = ? ORDER BY item_type, category`,
       [budgetId]
     );
 
     // Get actuals from invoices (revenue) and expenses
     const fy = b.financial_year;
     const [fyStart, fyEndSuffix] = fy.split('-');
+    // Support both '2025-26' (2-digit suffix) and '2025-2026' (4-digit)
+    const endYr = fyEndSuffix.length === 2 ? '20' + fyEndSuffix : fyEndSuffix;
     const startDate = `${fyStart}-04-01`;
-    const endDate = `20${fyEndSuffix}-03-31`;
+    const endDate = `${endYr}-03-31`;
 
     const actualRevenue = await query(
       `SELECT COALESCE(SUM(final_amount), 0) as total
-       FROM invoices WHERE invoice_date BETWEEN $1 AND $2
+       FROM invoices WHERE invoice_date BETWEEN ? AND ?
        AND status IN ('sent', 'paid', 'partially_paid')`,
       [startDate, endDate]
     );
 
     const actualExpenses = await query(
       `SELECT category, COALESCE(SUM(amount), 0) as total
-       FROM expenses WHERE expense_date BETWEEN $1 AND $2
+       FROM expenses WHERE expense_date BETWEEN ? AND ?
        AND status = 'approved'
        GROUP BY category`,
       [startDate, endDate]
@@ -138,8 +137,9 @@ class FinancialReportingService {
 
     const actualPayroll = await query(
       `SELECT COALESCE(SUM(total_earnings), 0) as total
-       FROM salary_slips WHERE DATE_FORMAT(payroll_month, '%Y-%m') >= DATE_FORMAT($1, '%Y-%m')
-         AND DATE_FORMAT(payroll_month, '%Y-%m') <= DATE_FORMAT($2, '%Y-%m')
+       FROM salary_slips
+       WHERE DATE_FORMAT(payroll_month, '%Y-%m') >= DATE_FORMAT(?, '%Y-%m')
+         AND DATE_FORMAT(payroll_month, '%Y-%m') <= DATE_FORMAT(?, '%Y-%m')
        AND status IN ('approved', 'paid')`,
       [startDate, endDate]
     );
@@ -198,9 +198,7 @@ class FinancialReportingService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Financial KPIs
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Calculate KPIs (pure computation, no DB).
@@ -238,9 +236,7 @@ class FinancialReportingService {
     };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Monthly Financial Snapshot
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async generateSnapshot(month) {
     const [year, mon] = month.split('-').map(Number);
@@ -252,7 +248,7 @@ class FinancialReportingService {
     const rev = await query(
       `SELECT COALESCE(SUM(final_amount), 0) as invoiced,
               COALESCE(SUM(payment_received), 0) as collected
-       FROM invoices WHERE strftime('%Y-%m', invoice_date) = $1
+       FROM invoices WHERE DATE_FORMAT(invoice_date, '%Y-%m') = ?
        AND status IN ('sent', 'paid', 'partially_paid')`,
       [month]
     );
@@ -260,14 +256,14 @@ class FinancialReportingService {
     // Expenses
     const exp = await query(
       `SELECT COALESCE(SUM(amount), 0) as total FROM expenses
-       WHERE strftime('%Y-%m', expense_date) = $1 AND status = 'approved'`,
+       WHERE DATE_FORMAT(expense_date, '%Y-%m') = ? AND status = 'approved'`,
       [month]
     );
 
     // Payroll
     const payroll = await query(
       `SELECT COALESCE(SUM(total_earnings), 0) as total FROM salary_slips
-       WHERE payroll_month = $1
+       WHERE payroll_month = ?
        AND status IN ('approved', 'paid')`,
       [month]
     );
@@ -276,7 +272,7 @@ class FinancialReportingService {
     const ar = await query(
       `SELECT COALESCE(SUM(payment_due), 0) as total FROM invoices
        WHERE status IN ('sent', 'partially_paid', 'overdue')
-       AND invoice_date <= $1`,
+       AND invoice_date <= ?`,
       [endDate]
     );
 
@@ -302,7 +298,7 @@ class FinancialReportingService {
     });
 
     // Upsert snapshot
-    const existing = await query(`SELECT id FROM financial_snapshots WHERE snapshot_month = $1`, [month]);
+    const existing = await query(`SELECT id FROM financial_snapshots WHERE snapshot_month = ?`, [month]);
     const snapshotData = {
       snapshot_month: month,
       financial_year: fy,
@@ -327,13 +323,13 @@ class FinancialReportingService {
 
     if (existing.rows.length > 0) {
       const fields = Object.keys(snapshotData).filter(k => k !== 'snapshot_month');
-      const sets = fields.map((f, i) => `${f} = $${i + 1}`).join(', ');
+      const sets = fields.map(f => `${f} = ?`).join(', ');
       const vals = fields.map(f => snapshotData[f]);
       vals.push(existing.rows[0].id);
-      await query(`UPDATE financial_snapshots SET ${sets} WHERE id = $${vals.length}`, vals);
+      await query(`UPDATE financial_snapshots SET ${sets} WHERE id = ?`, vals);
     } else {
       const fields = Object.keys(snapshotData);
-      const placeholders = fields.map((_, i) => `$${i + 1}`).join(', ');
+      const placeholders = fields.map(() => '?').join(', ');
       await query(
         `INSERT INTO financial_snapshots (${fields.join(', ')}) VALUES (${placeholders})`,
         fields.map(f => snapshotData[f])
@@ -345,21 +341,19 @@ class FinancialReportingService {
 
   async getSnapshots(financialYear) {
     const result = await query(
-      `SELECT * FROM financial_snapshots WHERE financial_year = $1 ORDER BY snapshot_month`,
+      `SELECT * FROM financial_snapshots WHERE financial_year = ? ORDER BY snapshot_month`,
       [financialYear]
     );
     return result.rows;
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Budget CRUD
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async createBudget(data) {
     await query(
       `INSERT INTO budgets (name, financial_year, budget_type, total_revenue_budget,
        total_expense_budget, notes)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [data.name, data.financial_year, data.budget_type || 'annual',
        data.total_revenue_budget || 0, data.total_expense_budget || 0, data.notes || null]
     );
@@ -368,16 +362,16 @@ class FinancialReportingService {
   }
 
   async getBudgets(financialYear) {
-    const conditions = financialYear ? 'WHERE financial_year = $1' : '';
+    const conditions = financialYear ? 'WHERE financial_year = ?' : '';
     const params = financialYear ? [financialYear] : [];
     const result = await query(`SELECT * FROM budgets ${conditions} ORDER BY created_at DESC`, params);
     return result.rows;
   }
 
   async getBudget(id) {
-    const budget = await query(`SELECT * FROM budgets WHERE id = $1`, [id]);
+    const budget = await query(`SELECT * FROM budgets WHERE id = ?`, [id]);
     if (budget.rows.length === 0) return null;
-    const items = await query(`SELECT * FROM budget_items WHERE budget_id = $1 ORDER BY item_type, category`, [id]);
+    const items = await query(`SELECT * FROM budget_items WHERE budget_id = ? ORDER BY item_type, category`, [id]);
     return { ...budget.rows[0], items: items.rows };
   }
 
@@ -389,7 +383,7 @@ class FinancialReportingService {
     await query(
       `INSERT INTO budget_items (budget_id, category, sub_category, item_type,
        apr, may, jun, jul, aug, sep, oct, nov, dec_val, jan, feb, mar, annual_total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [budgetId, data.category, data.sub_category || null, data.item_type,
        data.apr || 0, data.may || 0, data.jun || 0, data.jul || 0,
        data.aug || 0, data.sep || 0, data.oct || 0, data.nov || 0,
@@ -400,17 +394,15 @@ class FinancialReportingService {
 
   async approveBudget(id, userId) {
     await query(
-      `UPDATE budgets SET status = 'approved', approved_by = $1,
+      `UPDATE budgets SET status = 'approved', approved_by = ?,
        approved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 AND status = 'draft'`,
+       WHERE id = ? AND status = 'draft'`,
       [userId, id]
     );
     return this.getBudget(id);
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Helpers
-  // ═══════════════════════════════════════════════════════════════════════════
 
   _round(val) {
     return parseFloat(parseFloat(val || 0).toFixed(2));

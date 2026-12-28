@@ -1,0 +1,220 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const mysql = require('mysql2/promise');
+const logger = require('../utils/logger');
+const { assertValidDbName, isMultiTenantEnabled } = require('../tenancy/tenantContext');
+
+let masterPool = null;
+
+function getMasterPoolConfig() {
+  const dbName = assertValidDbName(process.env.MASTER_DB_NAME || 'saas_master');
+  return {
+    host: process.env.MASTER_DB_HOST || process.env.DB_HOST || '127.0.0.1',
+    port: parseInt(process.env.MASTER_DB_PORT || process.env.DB_PORT || '3306', 10),
+    user: process.env.MASTER_DB_USER || process.env.DB_USER,
+    password:
+      process.env.MASTER_DB_PASSWORD !== undefined
+        ? process.env.MASTER_DB_PASSWORD
+        : process.env.DB_PASSWORD,
+    database: dbName,
+    waitForConnections: true,
+    connectionLimit: parseInt(process.env.MASTER_DB_CONN_LIMIT || '10', 10),
+    queueLimit: 0,
+    connectTimeout: 10000,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 0,
+    timezone: '+05:30',
+    charset: 'utf8mb4',
+    multipleStatements: false,
+    dateStrings: true,
+  };
+}
+
+function normalizeParams(params = []) {
+  return params.map((p) => {
+    if (typeof p === 'boolean') return p ? 1 : 0;
+    if (p instanceof Date) return p.toISOString().slice(0, 19).replace('T', ' ');
+    if (p === undefined) return null;
+    return p;
+  });
+}
+
+function formatResult(resultRows) {
+  if (Array.isArray(resultRows)) {
+    return { rows: resultRows, rowCount: resultRows.length, insertId: 0 };
+  }
+  if (resultRows && typeof resultRows === 'object') {
+    return {
+      rows: [],
+      rowCount: resultRows.affectedRows || 0,
+      insertId: resultRows.insertId || 0,
+    };
+  }
+  return { rows: [], rowCount: 0, insertId: 0 };
+}
+
+async function executeOnMaster(executor, sql, params = []) {
+  const [resultRows] = await executor.query(sql, normalizeParams(params));
+  return formatResult(resultRows);
+}
+
+async function initMasterPool() {
+  if (masterPool) return masterPool;
+  const cfg = getMasterPoolConfig();
+  masterPool = mysql.createPool(cfg);
+  masterPool.on('error', (err) => {
+    logger.error('Unexpected master MySQL pool error:', err.message);
+  });
+  const conn = await masterPool.getConnection();
+  logger.info(`Master MySQL connected: ${cfg.host}:${cfg.port}/${cfg.database}`);
+  conn.release();
+  return masterPool;
+}
+
+async function initMasterDB() {
+  await initMasterPool();
+  const cfg = getMasterPoolConfig();
+
+  const [rows] = await masterPool.query(
+    "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = ? AND table_name = 'companies'",
+    [cfg.database]
+  );
+  const exists = Number(rows[0]?.cnt || 0) > 0;
+
+  if (!exists) {
+    logger.info(`Initializing master schema in ${cfg.database}...`);
+    const schemaPath = path.join(__dirname, 'masterSchema.sql');
+    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    const schemaConn = await mysql.createConnection({
+      ...cfg,
+      multipleStatements: true,
+    });
+    try {
+      await schemaConn.query(schemaSql);
+      logger.info('Master schema initialized successfully.');
+    } finally {
+      await schemaConn.end();
+    }
+  } else {
+    // Ensure newer control-plane tables exist on pre-existing master databases.
+    const schemaPath = path.join(__dirname, 'masterSchema.sql');
+    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    const schemaConn = await mysql.createConnection({
+      ...cfg,
+      multipleStatements: true,
+    });
+    try {
+      await schemaConn.query(schemaSql);
+      // Migrate pre-existing companies.status ENUM to include 'pending_verification'.
+      const [colRows] = await schemaConn.query(
+        `SELECT COLUMN_TYPE AS colType
+         FROM information_schema.columns
+         WHERE table_schema = ? AND table_name = 'companies' AND column_name = 'status'`,
+        [cfg.database]
+      );
+      const colType = String(colRows[0]?.colType || '');
+      if (colType && !colType.includes("'pending_verification'")) {
+        await schemaConn.query(
+          `ALTER TABLE companies
+           MODIFY COLUMN status ENUM('provisioning', 'pending_verification', 'trial', 'active', 'past_due', 'suspended', 'deleted')
+           NOT NULL DEFAULT 'provisioning'`
+        );
+      }
+    } finally {
+      await schemaConn.end();
+    }
+  }
+
+  return masterPool;
+}
+
+async function masterQuery(sql, params = []) {
+  if (!masterPool) {
+    throw new Error('Master MySQL pool not initialized. Call initMasterDB() first.');
+  }
+  return executeOnMaster(masterPool, sql, params);
+}
+
+async function withMasterTransaction(fn) {
+  if (!masterPool) {
+    throw new Error('Master MySQL pool not initialized. Call initMasterDB() first.');
+  }
+  const txId = crypto.randomBytes(6).toString('hex');
+  const conn = await masterPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const tx = {
+      id: txId,
+      connection: conn,
+      query: (sql, params = []) => executeOnMaster(conn, sql, params),
+    };
+    const result = await fn(tx);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch (_) {}
+    logger.error(`Master transaction ${txId} rolled back:`, err.message);
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function syncUserDirectoryEntry(email, companyId, isActive = true) {
+  if (!isMultiTenantEnabled() || !masterPool || !companyId || !email) return;
+  const normalizedEmail = String(email).trim().toLowerCase();
+  if (!normalizedEmail) return;
+  await masterQuery(
+    `INSERT INTO tenant_user_directory (email, company_id, is_active)
+     VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE is_active = ?, updated_at = CURRENT_TIMESTAMP`,
+    [normalizedEmail, Number(companyId), isActive ? 1 : 0, isActive ? 1 : 0]
+  );
+}
+
+async function updateUserDirectoryEmail(oldEmail, newEmail, companyId) {
+  if (!isMultiTenantEnabled() || !masterPool || !companyId) return;
+  const cleanOld = oldEmail ? String(oldEmail).trim().toLowerCase() : null;
+  const cleanNew = newEmail ? String(newEmail).trim().toLowerCase() : null;
+  if (cleanOld && cleanNew && cleanOld !== cleanNew) {
+    await masterQuery(
+      'DELETE FROM tenant_user_directory WHERE email = ? AND company_id = ?',
+      [cleanOld, Number(companyId)]
+    );
+  }
+  if (cleanNew) {
+    await syncUserDirectoryEntry(cleanNew, companyId, true);
+  }
+}
+
+async function closeMasterPool() {
+  if (masterPool) {
+    const closing = masterPool;
+    masterPool = null;
+    await closing.end();
+    logger.info('Master MySQL pool closed.');
+  }
+}
+
+const moduleExports = {
+  getMasterPoolConfig,
+  initMasterPool,
+  initMasterDB,
+  masterQuery,
+  withMasterTransaction,
+  syncUserDirectoryEntry,
+  updateUserDirectoryEmail,
+  closeMasterPool,
+};
+
+Object.defineProperty(moduleExports, 'masterPool', {
+  get() {
+    return masterPool;
+  },
+  enumerable: true,
+});
+
+module.exports = moduleExports;

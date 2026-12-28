@@ -2,7 +2,7 @@ const logger = require('../utils/logger.js');
 const express = require('express');
 const router = express.Router();
 const { query } = require('../database/connection');
-const { authMiddleware, requireRole } = require('../middleware/auth');
+const { authMiddleware, requireRole, requirePermission } = require('../middleware/auth');
 const path = require('path');
 const fs = require('fs');
 const { logError } = require('../utils/errorLogger');
@@ -10,7 +10,7 @@ const { logError } = require('../utils/errorLogger');
 router.use(authMiddleware);
 
 // GET /api/statements — List all saved statements with filters + pagination
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('view_statements', 'manage_settings'), async (req, res) => {
   try {
     const { domain, from_date, to_date, party_name, search, page = 1, limit = 25 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
@@ -20,45 +20,42 @@ router.get('/', async (req, res) => {
     let paramIdx = 1;
 
     if (domain) {
-      conditions.push(`domain = $${paramIdx++}`);
+      conditions.push('domain = ?');
       params.push(domain);
     }
     if (from_date) {
-      conditions.push(`generated_at >= $${paramIdx++}`);
+      conditions.push('generated_at >= ?');
       params.push(from_date);
     }
     if (to_date) {
-      conditions.push(`generated_at <= $${paramIdx++} || ' 23:59:59'`);
+      conditions.push('DATE(generated_at) <= ?');
       params.push(to_date);
     }
     if (party_name) {
-      conditions.push(`party_name LIKE $${paramIdx++}`);
+      conditions.push('party_name LIKE ?');
       params.push(`%${party_name}%`);
     }
     if (search) {
-      conditions.push(`(statement_number LIKE $${paramIdx} OR title LIKE $${paramIdx} OR party_name LIKE $${paramIdx})`);
-      params.push(`%${search}%`);
-      paramIdx++;
+      conditions.push('(statement_number LIKE ? OR title LIKE ? OR party_name LIKE ?)');
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    // Count total
     const countResult = await query(
       `SELECT COUNT(*) as total FROM saved_statements ${whereClause}`,
       params
     );
     const total = countResult.rows[0]?.total || 0;
 
-    // Fetch page
     const dataResult = await query(
       `SELECT id, domain, statement_number, title, reference_id, reference_type,
-              total_amount, tax_amount, period_from, period_to, 
+              total_amount, tax_amount, period_from, period_to,
               party_name, party_id, generated_at, pdf_path
        FROM saved_statements ${whereClause}
        ORDER BY generated_at DESC
-       LIMIT $${paramIdx} OFFSET $${paramIdx + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, parseInt(limit, 10), offset]
     );
 
     res.json({
@@ -79,7 +76,7 @@ router.get('/', async (req, res) => {
 });
 
 // GET /api/statements/export — Export filtered statements as CSV
-router.get('/export', async (req, res) => {
+router.get('/export', requireRole('admin'), async (req, res) => {
   try {
     const { domain, from_date, to_date, party_name } = req.query;
     
@@ -87,10 +84,10 @@ router.get('/export', async (req, res) => {
     let params = [];
     let paramIdx = 1;
 
-    if (domain) { conditions.push(`domain = $${paramIdx++}`); params.push(domain); }
-    if (from_date) { conditions.push(`generated_at >= $${paramIdx++}`); params.push(from_date); }
-    if (to_date) { conditions.push(`generated_at <= $${paramIdx++} || ' 23:59:59'`); params.push(to_date); }
-    if (party_name) { conditions.push(`party_name LIKE $${paramIdx++}`); params.push(`%${party_name}%`); }
+    if (domain) { conditions.push('domain = ?'); params.push(domain); }
+    if (from_date) { conditions.push('generated_at >= ?'); params.push(from_date); }
+    if (to_date) { conditions.push('DATE(generated_at) <= ?'); params.push(to_date); }
+    if (party_name) { conditions.push('party_name LIKE ?'); params.push(`%${party_name}%`); }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -124,13 +121,13 @@ router.get('/export', async (req, res) => {
 });
 
 // GET /api/statements/domain-counts — Quick counts per domain for tab badges
-router.get('/domain-counts', async (req, res) => {
+router.get('/domain-counts', requirePermission('view_statements', 'manage_settings'), async (req, res) => {
   try {
     const result = await query(
       `SELECT domain, COUNT(*) as count FROM saved_statements WHERE is_archived = 0 GROUP BY domain`
     );
     const counts = {};
-    result.rows.forEach(r => { counts[r.domain] = r.count; });
+    result.rows.forEach(r => { counts[r.domain] = parseInt(r.count || 0); });
     res.json({ success: true, data: counts });
   } catch (error) {
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'statements' });
@@ -140,10 +137,10 @@ router.get('/domain-counts', async (req, res) => {
 });
 
 // GET /api/statements/:id — Get full statement details including JSON snapshot
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('view_statements', 'manage_settings'), async (req, res) => {
   try {
     const result = await query(
-      `SELECT * FROM saved_statements WHERE id = $1 AND is_archived = 0`,
+      `SELECT * FROM saved_statements WHERE id = ? AND is_archived = 0`,
       [req.params.id]
     );
 
@@ -172,7 +169,7 @@ router.get('/:id', async (req, res) => {
 router.delete('/:id', requireRole('admin'), async (req, res) => {
   try {
     await query(
-      `UPDATE saved_statements SET is_archived = 1 WHERE id = $1`,
+      `UPDATE saved_statements SET is_archived = 1 WHERE id = ?`,
       [req.params.id]
     );
     res.json({ success: true, message: 'Statement archived' });

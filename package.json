@@ -3,60 +3,23 @@
   "version": "1.0.2",
   "description": "Enterprise Security Agency Platform for managing payroll, attendance, and clients.",
   "author": "",
-  "main": "main.js",
+  "main": "src/index.js",
   "scripts": {
-    "start": "electron .",
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
     "build:frontend": "npm --prefix frontend run build",
-    "build": "node scripts/build.js",
-    "build:win": "node scripts/build.js --win",
-    "build:linux": "node scripts/build.js --linux",
-    "build:mac": "node scripts/build.js --mac",
+    "build": "npm run build:frontend",
+    "migrate": "node src/database/migrationRunner.js",
+    "migrate:tenants": "node src/database/multiTenantMigrator.js",
+    "backup:drill": "node src/services/backupRestoreDrill.js",
+    "seed:dev": "node src/database/seed.js",
     "test": "jest --forceExit --detectOpenHandles --runInBand",
+    "lint": "npm --prefix frontend run lint",
+    "format": "prettier --write \"src/**/*.js\" \"tests/**/*.js\" \"frontend/src/**/*.{js,jsx,css}\"",
+    "format:check": "prettier --check \"src/**/*.js\" \"tests/**/*.js\" \"frontend/src/**/*.{js,jsx,css}\"",
+    "test:unit": "node -e \"process.env.SKIP_DB_SETUP='true'; require('child_process').execFileSync(process.execPath, ['node_modules/jest/bin/jest.js', '--forceExit', '--runInBand', 'tests/security/phase1.test.js', 'tests/database/phase2.test.js', 'tests/services/phase3_financial.test.js', 'tests/services/payroll/taxCalculator.test.js', 'tests/services/payroll/salarySlip.test.js', 'tests/tenancy/phase4_isolation.test.js', 'tests/saas/phase5_saas.test.js', 'tests/security/phase6_dpdp.test.js', 'tests/security/reaudit_fixes.test.js'], {stdio:'inherit'})\"",
     "test:coverage": "jest --coverage --forceExit --detectOpenHandles --runInBand",
-    "test:watch": "jest --watch",
-    "seed": "node seed.js"
-  },
-  "build": {
-    "appId": "com.security.agency",
-    "productName": "Security Firm Management",
-    "directories": {
-      "output": "electron-dist"
-    },
-    "files": [
-      "main.js",
-      "preload.js",
-      "src/**/*",
-      "frontend-dist/**/*",
-      "package.json"
-    ],
-    "asarUnpack": [
-      "node_modules/mysql2/**/*"
-    ],
-    "npmRebuild": false,
-    "win": {
-      "target": "nsis",
-      "icon": "build/icons/win/icon.ico"
-    },
-    "mac": {
-      "target": ["dmg", "zip"],
-      "identity": null
-    },
-    "linux": {
-      "target": ["AppImage", "deb"],
-      "category": "Office"
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "createDesktopShortcut": "always",
-      "createStartMenuShortcut": true,
-      "shortcutName": "Security Firm Management"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "het1621",
-      "repo": "security_ferm_SW"
-    }
+    "test:watch": "jest --watch"
   },
   "keywords": [],
   "license": "ISC",
@@ -71,7 +34,6 @@
     "dayjs": "^1.11.21",
     "decimal.js": "^10.6.0",
     "dotenv": "^17.4.2",
-    "electron-updater": "^6.3.0",
     "exceljs": "^3.4.0",
     "express": "^5.2.1",
     "express-rate-limit": "^8.5.2",
@@ -90,8 +52,6 @@
   },
   "devDependencies": {
     "concurrently": "^10.0.3",
-    "electron": "^43.1.0",
-    "electron-builder": "^26.15.2",
     "jest": "^30.4.2",
     "supertest": "^7.2.2",
     "wait-on": "^9.0.10"

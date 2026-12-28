@@ -2,6 +2,7 @@ import React from 'react';
 import axios from 'axios';
 import { AlertCircle, RotateCcw } from 'lucide-react';
 import { getApiBaseUrl } from '../utils/apiUrl';
+import { getCsrfHeaders } from '../utils/csrf';
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -24,12 +25,13 @@ class ErrorBoundary extends React.Component {
         endpoint: window.location.pathname,
         method: 'FRONTEND',
       }, {
+        withCredentials: true,
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': localStorage.getItem('token') ? `Bearer ${localStorage.getItem('token')}` : undefined
+          ...getCsrfHeaders(),
         }
       }).catch(() => {});
-    } catch (e) {
+    } catch {
       // ignore
     }
   }

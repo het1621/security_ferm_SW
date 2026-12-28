@@ -6,7 +6,7 @@
 
 const Joi = require('joi');
 
-// ─── Reusable helpers ────────────────────────────────────────────────────────
+// Reusable helpers
 
 const indianPhone = Joi.string()
   .replace(/[\-\s]/g, '')
@@ -17,7 +17,7 @@ const optionalEmail = Joi.string().email({ tlds: { allow: false } }).optional().
 
 const positiveDecimal = Joi.number().positive().precision(2);
 
-// ─── validate middleware factory ─────────────────────────────────────────────
+// validate middleware factory
 
 /**
  * Returns an Express middleware that validates req.body against the given schema.
@@ -63,7 +63,7 @@ function validateIdParam(paramName = 'id') {
   };
 }
 
-// ─── Schemas ─────────────────────────────────────────────────────────────────
+// Schemas
 
 // POST /api/clients
 const createClientSchema = Joi.object({
@@ -153,6 +153,17 @@ const updateEmployeeSchema = createEmployeeSchema.fork(
   ['full_name', 'phone', 'date_of_joining'],
   (schema) => schema.optional()
 ).append({
+  // Allow masked placeholders round-tripped from GET /api/employees; route preserves stored ciphertext.
+  aadhar_number: Joi.alternatives().try(
+    Joi.string().pattern(/^\d{12}$/),
+    Joi.string().pattern(/^XXXX-XXXX-\d{4}$/),
+    Joi.string().valid('')
+  ).optional().allow(null).label('Aadhar number'),
+  pan_number: Joi.alternatives().try(
+    Joi.string().pattern(/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/),
+    Joi.string().pattern(/^XXXXX[A-Z0-9]{4}$/),
+    Joi.string().valid('')
+  ).optional().allow(null).label('PAN number'),
   is_active: Joi.alternatives().try(Joi.boolean(), Joi.number().valid(0, 1)).optional(),
 });
 
@@ -176,13 +187,13 @@ const generatePayrollSchema = Joi.object({
   entries: Joi.array().items(
     Joi.object({
       employee_id: Joi.number().integer().positive().required(),
-      days_worked: Joi.number().min(0).max(62).required()
+      days_worked: Joi.number().min(0).max(31).optional().allow(null)
     })
-  ).required(),
+  ).min(1).required(),
   month: Joi.string()
-    .pattern(/^\d{4}-\d{2}-\d{2}$/)
+    .pattern(/^\d{4}-\d{2}(?:-\d{2})?$/)
     .required()
-    .messages({ 'string.pattern.base': 'Month must be in YYYY-MM-DD format (use first day of the month)' })
+    .messages({ 'string.pattern.base': 'Month must be in YYYY-MM or YYYY-MM-DD format' })
     .label('Payroll month'),
 });
 
@@ -245,7 +256,7 @@ const loginSchema = Joi.object({
   password: Joi.string().min(6).max(200).required().label('Password'),
 });
 
-// ─── Exports ─────────────────────────────────────────────────────────────────
+// Exports
 
 module.exports = {
   validate,

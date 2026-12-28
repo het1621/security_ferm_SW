@@ -21,9 +21,7 @@ const bankAccountSchema = Joi.object({
   opening_balance_date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).allow('', null).optional()
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/bank-accounts — List all accounts
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
     const { active_only } = req.query;
@@ -53,9 +51,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/bank-accounts/:id — Get single account with balance
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -66,7 +62,7 @@ router.get('/:id', async (req, res) => {
                COALESCE((SELECT SUM(v.amount) FROM vouchers v WHERE v.credit_account_id = ba.id AND v.status = 'posted'), 0)
                as current_balance
       FROM bank_accounts ba
-      WHERE ba.id = $1
+      WHERE ba.id = ?
     `, [id]);
 
     if (result.rows.length === 0) {
@@ -80,9 +76,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /api/bank-accounts — Create a new account
-// ─────────────────────────────────────────────────────────────────────────────
 router.post('/', async (req, res) => {
   try {
     const { error, value } = bankAccountSchema.validate(req.body);
@@ -98,11 +92,11 @@ router.post('/', async (req, res) => {
 
     const result = await query(`
       INSERT INTO bank_accounts (account_name, account_type, account_number, bank_name, ifsc_code, branch, opening_balance, opening_balance_date, created_by)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      RETURNING *
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [account_name, account_type, account_number || null, bank_name || null, ifsc_code || null, branch || null, opening_balance, opening_balance_date || null, req.user.userId]);
+    const created = await query('SELECT * FROM bank_accounts WHERE id = ?', [result.insertId]);
 
-    res.status(201).json({ success: true, data: result.rows[0], message: 'Bank account created successfully' });
+    res.status(201).json({ success: true, data: created.rows[0], message: 'Bank account created successfully' });
   } catch (error) {
     logError(error, req, { feature: 'bank-accounts' });
     logger.error('Create bank account error:', error);
@@ -110,9 +104,7 @@ router.post('/', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // PUT /api/bank-accounts/:id — Update account
-// ─────────────────────────────────────────────────────────────────────────────
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -129,16 +121,16 @@ router.put('/:id', async (req, res) => {
 
     const result = await query(`
       UPDATE bank_accounts
-      SET account_name = $1, account_type = $2, account_number = $3, bank_name = $4,
-          ifsc_code = $5, branch = $6, opening_balance = $7, opening_balance_date = $8
-      WHERE id = $9
+      SET account_name = ?, account_type = ?, account_number = ?, bank_name = ?,
+          ifsc_code = ?, branch = ?, opening_balance = ?, opening_balance_date = ?
+      WHERE id = ?
     `, [account_name, account_type, account_number || null, bank_name || null, ifsc_code || null, branch || null, opening_balance, opening_balance_date || null, id]);
 
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: 'Account not found' });
     }
 
-    const updated = await query('SELECT * FROM bank_accounts WHERE id=$1', [id]);
+    const updated = await query('SELECT * FROM bank_accounts WHERE id=?', [id]);
     res.json({ success: true, data: updated.rows[0], message: 'Account updated successfully' });
   } catch (error) {
     logError(error, req, { feature: 'bank-accounts' });
@@ -146,9 +138,7 @@ router.put('/:id', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // DELETE /api/bank-accounts/:id — Soft delete (deactivate)
-// ─────────────────────────────────────────────────────────────────────────────
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -156,18 +146,18 @@ router.delete('/:id', async (req, res) => {
     // Check if account has posted vouchers
     const voucherCheck = await query(`
       SELECT COUNT(*) as count FROM vouchers
-      WHERE (debit_account_id = $1 OR credit_account_id = $1) AND status = 'posted'
-    `, [id]);
+      WHERE (debit_account_id = ? OR credit_account_id = ?) AND status = 'posted'
+    `, [id, id]);
 
     const result = await query(`
-      UPDATE bank_accounts SET is_active = 0 WHERE id = $1
+      UPDATE bank_accounts SET is_active = 0 WHERE id = ?
     `, [id]);
 
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: 'Account not found' });
     }
 
-    const deleted = await query('SELECT * FROM bank_accounts WHERE id=$1', [id]);
+    const deleted = await query('SELECT * FROM bank_accounts WHERE id=?', [id]);
     const hasVouchers = voucherCheck.rows[0].count > 0;
     res.json({
       success: true,
@@ -182,31 +172,26 @@ router.delete('/:id', async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /api/bank-accounts/:id/statement — Bank book / Cash book
-// ─────────────────────────────────────────────────────────────────────────────
 router.get('/:id/statement', async (req, res) => {
   try {
     const { id } = req.params;
     const { from_date, to_date } = req.query;
 
     let dateFilter = '';
-    const params = [id, id];
-    let pc = 3;
+    const params = [id, id, id, id];
 
     if (from_date) {
-      dateFilter += ` AND v.voucher_date >= $${pc}`;
+      dateFilter += ' AND v.voucher_date >= ?';
       params.push(from_date);
-      pc++;
     }
     if (to_date) {
-      dateFilter += ` AND v.voucher_date <= $${pc}`;
+      dateFilter += ' AND v.voucher_date <= ?';
       params.push(to_date);
-      pc++;
     }
 
     // Get account info
-    const accountResult = await query('SELECT * FROM bank_accounts WHERE id = $1', [id]);
+    const accountResult = await query('SELECT * FROM bank_accounts WHERE id = ?', [id]);
     if (accountResult.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Account not found' });
     }
@@ -214,12 +199,12 @@ router.get('/:id/statement', async (req, res) => {
     // Get all vouchers for this account
     const result = await query(`
       SELECT v.*,
-             CASE WHEN v.debit_account_id = $1 THEN v.amount ELSE 0 END as debit_amount,
-             CASE WHEN v.credit_account_id = $2 THEN v.amount ELSE 0 END as credit_amount,
+             CASE WHEN v.debit_account_id = ? THEN v.amount ELSE 0 END as debit_amount,
+             CASE WHEN v.credit_account_id = ? THEN v.amount ELSE 0 END as credit_amount,
              u.full_name as created_by_name
       FROM vouchers v
       LEFT JOIN users u ON v.created_by = u.id
-      WHERE (v.debit_account_id = $1 OR v.credit_account_id = $2)
+      WHERE (v.debit_account_id = ? OR v.credit_account_id = ?)
         AND v.status = 'posted'
         ${dateFilter}
       ORDER BY v.voucher_date ASC, v.created_at ASC

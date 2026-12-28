@@ -28,7 +28,7 @@ const salaryStructureService = require('../services/payroll/salaryStructureServi
 router.use(authMiddleware);
 router.use(requirePermission('manage_payroll'));
 
-// ─── Validation ──────────────────────────────────────────────────────────────
+// Validation
 
 const createSchema = Joi.object({
   name: Joi.string().max(100).required(),
@@ -75,7 +75,7 @@ const updateSchema = Joi.object({
   ),
 }).min(1);
 
-// ─── Routes ──────────────────────────────────────────────────────────────────
+// Routes
 
 router.get('/', async (req, res) => {
   try {

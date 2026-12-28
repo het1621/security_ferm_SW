@@ -27,12 +27,11 @@ async function saveStatement({
       : JSON.stringify(statement_data);
 
     const result = await query(
-      `INSERT INTO saved_statements 
+      `INSERT INTO saved_statements
         (domain, statement_number, title, reference_id, reference_type,
          statement_data, pdf_path, total_amount, tax_amount,
          period_from, period_to, party_name, party_id, generated_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-       RETURNING id`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         domain, statement_number, title, reference_id, reference_type,
         dataStr, pdf_path, total_amount, tax_amount,
@@ -40,7 +39,7 @@ async function saveStatement({
       ]
     );
 
-    return result.rows[0]?.id || null;
+    return result.insertId || null;
   } catch (error) {
     // Log but don't throw — statement saving should never break the main transaction
     logger.error(`[StatementSaver] Failed to save ${domain} statement "${statement_number}":`, error.message);

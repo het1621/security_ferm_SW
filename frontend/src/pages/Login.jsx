@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { ShieldAlert, Lock, Mail, Loader2, Wifi, ChevronDown, AlertCircle, Info, AlertTriangle } from 'lucide-react';
+import { ShieldAlert, Lock, Mail, Loader2, ChevronDown, AlertCircle, Info, AlertTriangle } from 'lucide-react';
 
 // Error type color mapping
 const ERROR_COLOR_MAP = {
@@ -47,7 +47,7 @@ const ERROR_MESSAGES = {
   },
   CONNECTION_REFUSED: {
     message: 'Cannot connect to server',
-    action: 'Check your network connection or configure the server IP in Network Setup',
+    action: 'Check your internet connection and try again',
     icon: AlertTriangle
   },
   TIMEOUT: {
@@ -65,10 +65,10 @@ const ERROR_MESSAGES = {
 export default function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [companySlug, setCompanySlug] = useState('');
+  const [showWorkspaceField, setShowWorkspaceField] = useState(false);
   const [error, setError] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [showNetworkSetup, setShowNetworkSetup] = useState(false);
-  const [serverIP, setServerIP] = useState(localStorage.getItem('serverIP') || '');
   const [showErrorDetails, setShowErrorDetails] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
@@ -107,9 +107,9 @@ export default function Login() {
         code: 'CONNECTION_REFUSED',
         type: 'NETWORK_ERROR',
         message: 'Cannot connect to server',
-        details: `Connection refused at ${serverIP || 'localhost:3000'}. Is the server running?`,
+        details: 'Connection refused by the API server. Please ensure the server is running.',
         statusCode: 0,
-        action: 'Check if the SecurManage server is running. Click "Network Setup" to configure the correct server IP',
+        action: 'Verify the server is running and try again.',
         retryable: true,
         timestamp: new Date().toISOString()
       };
@@ -120,9 +120,9 @@ export default function Login() {
         code: 'DNS_RESOLUTION_FAILED',
         type: 'NETWORK_ERROR',
         message: 'Cannot resolve server address',
-        details: `DNS resolution failed for ${serverIP || 'localhost'}`,
+        details: 'DNS resolution failed while reaching the API server.',
         statusCode: 0,
-        action: 'Check your network connection and server IP configuration in Network Setup',
+        action: 'Check your internet connection and server address, then try again.',
         retryable: true,
         timestamp: new Date().toISOString()
       };
@@ -266,14 +266,17 @@ export default function Login() {
     setIsSubmitting(true);
 
     try {
-      await login(email, password);
+      await login(email, password, companySlug);
       navigate('/');
     } catch (err) {
       const categorizedError = categorizeError(err);
+      if (categorizedError.code === 'COMPANY_SLUG_REQUIRED') {
+        setShowWorkspaceField(true);
+      }
       setError(categorizedError);
       
       // Log error for debugging (only in development)
-      if (process.env.NODE_ENV === 'development') {
+      if (import.meta.env.DEV) {
         console.error('Login Error Details:', categorizedError);
       }
     } finally {
@@ -374,18 +377,6 @@ export default function Login() {
                   </div>
                 )}
 
-                {/* Network Setup Quick Link */}
-                {['CONNECTION_REFUSED', 'DNS_RESOLUTION_FAILED', 'NO_INTERNET'].includes(error.code) && (
-                  <div className={`border-t ${currentColorClasses.border} px-4 py-2 bg-opacity-50`}>
-                    <button
-                      onClick={() => setShowNetworkSetup(true)}
-                      className={`text-xs font-semibold flex items-center gap-1 ${currentColorClasses.text} hover:underline`}
-                    >
-                      <Wifi className="w-3 h-3" />
-                      Open Network Setup
-                    </button>
-                  </div>
-                )}
               </div>
             )}
 
@@ -432,6 +423,20 @@ export default function Login() {
                 </div>
               </div>
 
+              {showWorkspaceField && (
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1.5">Company Workspace Slug</label>
+                  <input
+                    type="text"
+                    value={companySlug}
+                    onChange={(e) => setCompanySlug(e.target.value)}
+                    disabled={isSubmitting}
+                    className="block w-full px-3 py-2.5 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent transition-shadow bg-slate-50 focus:bg-white disabled:bg-slate-100 disabled:cursor-not-allowed"
+                    placeholder="acme-security"
+                  />
+                </div>
+              )}
+
               {/* Submit Button */}
               <button
                 type="submit"
@@ -448,66 +453,19 @@ export default function Login() {
           </div>
 
           {/* Footer */}
-          <div className="px-8 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
-            <p className="text-xs text-slate-500">Secure AES-256 Encrypted Connection</p>
-            <button 
-              onClick={() => setShowNetworkSetup(true)}
-              className="text-xs flex items-center text-slate-500 hover:text-teal-600 transition-colors"
+          <div className="px-8 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+            <button
+              type="button"
+              onClick={() => setShowWorkspaceField((v) => !v)}
+              className="text-slate-500 hover:text-slate-700 underline-offset-2 hover:underline"
             >
-              <Wifi className="w-3 h-3 mr-1" />
-              Network Setup
+              {showWorkspaceField ? 'Hide workspace slug' : 'Use workspace slug'}
             </button>
+            <Link to="/signup" className="font-medium text-teal-600 hover:text-teal-500">
+              Create company workspace
+            </Link>
           </div>
         </div>
-
-        {/* Network Setup Modal */}
-        {showNetworkSetup && (
-          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-            <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-6 animate-slide-up">
-              <h3 className="text-lg font-bold text-slate-800 mb-2">Network Server Setup</h3>
-              <p className="text-sm text-slate-600 mb-4">
-                Configure your SecurManage server connection. If you're connecting over WiFi, enter the main computer's IP address.
-              </p>
-              
-              <div className="bg-blue-50 border border-blue-100 rounded-lg p-3 mb-4">
-                <p className="text-xs text-blue-700">
-                  <span className="font-semibold">Tip:</span> Leave blank if connecting to the same computer. For network connections, use the server's IP address (e.g., 192.168.1.100)
-                </p>
-              </div>
-
-              <input
-                type="text"
-                placeholder="e.g. 192.168.1.100"
-                value={serverIP}
-                onChange={(e) => setServerIP(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 focus:outline-none mb-4"
-              />
-              
-              <div className="flex justify-end space-x-3">
-                <button
-                  onClick={() => setShowNetworkSetup(false)}
-                  className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => {
-                    if (serverIP && serverIP.trim()) {
-                      localStorage.setItem('serverIP', serverIP.trim());
-                    } else {
-                      localStorage.removeItem('serverIP');
-                    }
-                    setShowNetworkSetup(false);
-                    // No reload needed — api.js reads serverIP dynamically on every request
-                  }}
-                  className="px-4 py-2 text-sm font-medium text-white bg-teal-600 rounded-lg hover:bg-teal-700"
-                >
-                  Save & Connect
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

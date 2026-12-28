@@ -23,7 +23,7 @@ class ErrorLogger {
     }
 
     // Log to console in development
-    if (process.env.NODE_ENV === 'development') {
+    if (import.meta.env.DEV) {
       console.group(`🔴 Error Logged: ${errorInfo.code}`);
       console.log('Full Details:', logEntry);
       console.groupEnd();
@@ -35,7 +35,7 @@ class ErrorLogger {
 
   sendToServer(logEntry) {
     // Only in production, and only send critical errors
-    if (process.env.NODE_ENV === 'production' && 
+    if (import.meta.env.PROD && 
         ['SERVER_ERROR', 'NETWORK_ERROR', 'UNKNOWN_ERROR'].includes(logEntry.type)) {
       
       // Non-blocking send

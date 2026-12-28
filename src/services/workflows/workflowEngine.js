@@ -15,9 +15,7 @@ const logger = require('../../utils/logger');
 
 class WorkflowEngine {
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Condition Evaluation (pure logic, no DB)
-  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Evaluate a condition against entity data.
@@ -67,16 +65,13 @@ class WorkflowEngine {
     return { approved: false, reason: null };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Rule CRUD
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getRules(filters = {}) {
     const { trigger_entity, is_active = 1 } = filters;
-    let conditions = ['is_active = $1'];
-    let params = [is_active];
-    let pc = 2;
-    if (trigger_entity) { conditions.push(`trigger_entity = $${pc}`); params.push(trigger_entity); pc++; }
+    const conditions = ['is_active = ?'];
+    const params = [is_active];
+    if (trigger_entity) { conditions.push('trigger_entity = ?'); params.push(trigger_entity); }
 
     const result = await query(
       `SELECT * FROM workflow_rules WHERE ${conditions.join(' AND ')} ORDER BY priority, name`,
@@ -86,7 +81,7 @@ class WorkflowEngine {
   }
 
   async getRule(id) {
-    const result = await query(`SELECT * FROM workflow_rules WHERE id = $1`, [id]);
+    const result = await query(`SELECT * FROM workflow_rules WHERE id = ?`, [id]);
     return result.rows[0] || null;
   }
 
@@ -94,7 +89,7 @@ class WorkflowEngine {
     await query(
       `INSERT INTO workflow_rules (name, description, trigger_entity, trigger_event,
        condition_json, action_type, action_config, priority, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [data.name, data.description || null, data.trigger_entity, data.trigger_event,
        JSON.stringify(data.condition || {}), data.action_type,
        JSON.stringify(data.action_config || {}), data.priority || 5, data.created_by || null]
@@ -106,26 +101,23 @@ class WorkflowEngine {
   async updateRule(id, data) {
     const fields = [];
     const params = [];
-    let pc = 1;
     for (const key of ['name', 'description', 'trigger_entity', 'trigger_event', 'action_type', 'priority', 'is_active']) {
-      if (data[key] !== undefined) { fields.push(`${key} = $${pc}`); params.push(data[key]); pc++; }
+      if (data[key] !== undefined) { fields.push(`${key} = ?`); params.push(data[key]); }
     }
-    if (data.condition !== undefined) { fields.push(`condition_json = $${pc}`); params.push(JSON.stringify(data.condition)); pc++; }
-    if (data.action_config !== undefined) { fields.push(`action_config = $${pc}`); params.push(JSON.stringify(data.action_config)); pc++; }
+    if (data.condition !== undefined) { fields.push('condition_json = ?'); params.push(JSON.stringify(data.condition)); }
+    if (data.action_config !== undefined) { fields.push('action_config = ?'); params.push(JSON.stringify(data.action_config)); }
     if (fields.length === 0) return this.getRule(id);
     fields.push('updated_at = CURRENT_TIMESTAMP');
     params.push(id);
-    await query(`UPDATE workflow_rules SET ${fields.join(', ')} WHERE id = $${pc}`, params);
+    await query(`UPDATE workflow_rules SET ${fields.join(', ')} WHERE id = ?`, params);
     return this.getRule(id);
   }
 
   async deleteRule(id) {
-    await query(`UPDATE workflow_rules SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
+    await query(`UPDATE workflow_rules SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Rule Execution
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async executeRulesForEvent(triggerEntity, triggerEvent, entityData) {
     const startTime = Date.now();
@@ -154,7 +146,7 @@ class WorkflowEngine {
 
         await query(
           `UPDATE workflow_rules SET execution_count = execution_count + 1,
-           last_executed = CURRENT_TIMESTAMP WHERE id = $1`, [rule.id]
+           last_executed = CURRENT_TIMESTAMP WHERE id = ?`, [rule.id]
         );
         await this._logExecution(rule.id, entityData, true, JSON.stringify(actionResult), 'success');
         results.push({ rule: rule.name, status: 'executed', result: actionResult });
@@ -187,7 +179,7 @@ class WorkflowEngine {
   async _createNotification(config, entityData) {
     await query(
       `INSERT INTO notifications (user_id, title, message, type, category, entity_type, entity_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [entityData.user_id || null, config.title || 'Workflow Alert',
        config.message || 'Action required', config.type || 'info',
        entityData.entity_type || null, entityData.entity_type || null,
@@ -200,7 +192,7 @@ class WorkflowEngine {
     if (entityData.invoice_id) {
       await query(
         `INSERT INTO reminder_escalations (invoice_id, escalation_level, days_overdue,
-         reminder_type, sent_to) VALUES ($1, $2, $3, $4, $5)`,
+         reminder_type, sent_to) VALUES (?, ?, ?, ?, ?)`,
         [entityData.invoice_id, entityData.escalation_level || 1,
          entityData.days_overdue || 0, config.reminder_type || 'gentle',
          entityData.client_email || null]
@@ -212,31 +204,30 @@ class WorkflowEngine {
   async _logExecution(ruleId, triggerData, conditionResult, actionResult, status) {
     await query(
       `INSERT INTO workflow_logs (workflow_rule_id, trigger_data, condition_result, action_result, status)
-       VALUES ($1, $2, $3, $4, $5)`,
+       VALUES (?, ?, ?, ?, ?)`,
       [ruleId, JSON.stringify(triggerData).substring(0, 1000), conditionResult ? 1 : 0, actionResult, status]
     );
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Notifications
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getNotifications(userId, filters = {}) {
     const { is_read, page = 1, limit = 50 } = filters;
-    let conditions = ['user_id = $1 OR user_id IS NULL'];
-    let params = [userId];
-    let pc = 2;
-    if (is_read !== undefined) { conditions.push(`is_read = $${pc}`); params.push(is_read); pc++; }
+    const conditions = ['(user_id = ? OR user_id IS NULL)'];
+    const params = [userId];
+    if (is_read !== undefined) { conditions.push('is_read = ?'); params.push(is_read); }
 
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const p = parseInt(page, 10) || 1;
+    const l = parseInt(limit, 10) || 50;
+    const offset = (p - 1) * l;
     const result = await query(
       `SELECT * FROM notifications WHERE ${conditions.join(' AND ')}
-       ORDER BY created_at DESC LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...params, l, offset]
     );
 
     const unreadCount = await query(
-      `SELECT COUNT(*) as count FROM notifications WHERE (user_id = $1 OR user_id IS NULL) AND is_read = 0`,
+      `SELECT COUNT(*) as count FROM notifications WHERE (user_id = ? OR user_id IS NULL) AND is_read = 0`,
       [userId]
     );
 
@@ -245,7 +236,7 @@ class WorkflowEngine {
 
   async markRead(notificationId) {
     await query(
-      `UPDATE notifications SET is_read = 1, read_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      `UPDATE notifications SET is_read = 1, read_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [notificationId]
     );
   }
@@ -253,23 +244,21 @@ class WorkflowEngine {
   async markAllRead(userId) {
     await query(
       `UPDATE notifications SET is_read = 1, read_at = CURRENT_TIMESTAMP
-       WHERE (user_id = $1 OR user_id IS NULL) AND is_read = 0`,
+       WHERE (user_id = ? OR user_id IS NULL) AND is_read = 0`,
       [userId]
     );
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Invoice Overdue Scanner
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async scanOverdueInvoices() {
     const overdueInvoices = await query(
       `SELECT i.*, c.company_name, c.email as client_email,
-              julianday('now') - julianday(i.due_date) as days_overdue
+              DATEDIFF(CURDATE(), i.due_date) as days_overdue
        FROM invoices i
        JOIN clients c ON i.client_id = c.id
        WHERE i.status IN ('sent', 'partially_paid', 'overdue')
-         AND i.due_date < date('now')
+         AND i.due_date < CURDATE()
        ORDER BY i.due_date ASC`
     );
 
@@ -280,7 +269,7 @@ class WorkflowEngine {
 
       // Check if reminder already sent at this level
       const existing = await query(
-        `SELECT id FROM reminder_escalations WHERE invoice_id = $1 AND escalation_level = $2`,
+        `SELECT id FROM reminder_escalations WHERE invoice_id = ? AND escalation_level = ?`,
         [inv.id, escalation.level]
       );
       if (existing.rows.length > 0) continue;
@@ -297,9 +286,7 @@ class WorkflowEngine {
     return { scanned: overdueInvoices.rows.length, reminders_created: reminders };
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Auto-Approval Rules
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getAutoApprovalRules() {
     const result = await query(`SELECT * FROM auto_approval_rules WHERE is_active = 1 ORDER BY entity_type`);
@@ -310,7 +297,7 @@ class WorkflowEngine {
     await query(
       `INSERT INTO auto_approval_rules (name, entity_type, max_amount, category_match,
        requires_budget_check, applicable_roles)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [data.name, data.entity_type, data.max_amount || null,
        data.category_match || null, data.requires_budget_check ? 1 : 0,
        data.applicable_roles || 'admin']
@@ -318,19 +305,18 @@ class WorkflowEngine {
     return this.getAutoApprovalRules();
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
   // Workflow Logs
-  // ═══════════════════════════════════════════════════════════════════════════
 
   async getLogs(filters = {}) {
     const { rule_id, status, page = 1, limit = 50 } = filters;
-    let conditions = [];
-    let params = [];
-    let pc = 1;
-    if (rule_id) { conditions.push(`wl.workflow_rule_id = $${pc}`); params.push(rule_id); pc++; }
-    if (status) { conditions.push(`wl.status = $${pc}`); params.push(status); pc++; }
+    const conditions = [];
+    const params = [];
+    if (rule_id) { conditions.push('wl.workflow_rule_id = ?'); params.push(rule_id); }
+    if (status) { conditions.push('wl.status = ?'); params.push(status); }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const p = parseInt(page, 10) || 1;
+    const l = parseInt(limit, 10) || 50;
+    const offset = (p - 1) * l;
 
     const result = await query(
       `SELECT wl.*, wr.name as rule_name
@@ -338,8 +324,8 @@ class WorkflowEngine {
        JOIN workflow_rules wr ON wl.workflow_rule_id = wr.id
        ${where}
        ORDER BY wl.created_at DESC
-       LIMIT $${pc} OFFSET $${pc + 1}`,
-      [...params, parseInt(limit), offset]
+       LIMIT ? OFFSET ?`,
+      [...params, l, offset]
     );
     return result.rows;
   }

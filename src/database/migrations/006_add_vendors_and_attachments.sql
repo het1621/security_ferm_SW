@@ -2,7 +2,7 @@
 
 -- 1. Create Vendors Table
 CREATE TABLE IF NOT EXISTS vendors (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     contact_info TEXT,
     is_active BOOLEAN DEFAULT 1,
@@ -26,10 +26,10 @@ WHERE vendor_name IS NOT NULL AND vendor_name != '';
 
 -- 3. Create Recurring Expenses Table
 CREATE TABLE IF NOT EXISTS recurring_expenses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INT AUTO_INCREMENT PRIMARY KEY,
     title VARCHAR(255) NOT NULL,
     category VARCHAR(100) NOT NULL,
-    amount REAL NOT NULL,
+    amount DOUBLE NOT NULL,
     vendor_id INTEGER REFERENCES vendors(id),
     payment_method VARCHAR(50) DEFAULT 'bank_transfer',
     frequency VARCHAR(50) DEFAULT 'monthly', -- 'monthly', 'weekly', 'yearly'

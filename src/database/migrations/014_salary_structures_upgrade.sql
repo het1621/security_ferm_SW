@@ -7,7 +7,7 @@
 -- 1. Salary Components (dynamic, user-definable)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS salary_components (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   code VARCHAR(30) UNIQUE NOT NULL,
   name VARCHAR(100) NOT NULL,
   type VARCHAR(20) NOT NULL CHECK (type IN ('earning', 'deduction')),
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS salary_components (
 -- 2. Link salary structures to components (many-to-many)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS salary_structure_components (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   salary_structure_id INTEGER NOT NULL,
   salary_component_id INTEGER NOT NULL,
   amount DECIMAL(10,2) DEFAULT 0,
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS salary_structure_components (
 -- 3. Salary Slips (with approval workflow)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS salary_slips (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   employee_id INTEGER NOT NULL,
   payroll_month VARCHAR(7) NOT NULL,
   salary_structure_id INTEGER,
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS salary_slips (
 -- 4. Salary Slip Line Items (component breakdown)
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS salary_slip_components (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INT AUTO_INCREMENT PRIMARY KEY,
   salary_slip_id INTEGER NOT NULL,
   component_code VARCHAR(30) NOT NULL,
   component_name VARCHAR(100) NOT NULL,
@@ -109,11 +109,11 @@ CREATE TABLE IF NOT EXISTS salary_slip_components (
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 5. Indexes
 -- ═══════════════════════════════════════════════════════════════════════════
-CREATE INDEX IF NOT EXISTS idx_salary_slips_employee ON salary_slips(employee_id);
-CREATE INDEX IF NOT EXISTS idx_salary_slips_month ON salary_slips(payroll_month);
-CREATE INDEX IF NOT EXISTS idx_salary_slips_status ON salary_slips(status);
-CREATE INDEX IF NOT EXISTS idx_salary_components_type ON salary_components(type);
-CREATE INDEX IF NOT EXISTS idx_ssc_structure ON salary_structure_components(salary_structure_id);
+CREATE INDEX idx_salary_slips_employee ON salary_slips(employee_id);
+CREATE INDEX idx_salary_slips_month ON salary_slips(payroll_month);
+CREATE INDEX idx_salary_slips_status ON salary_slips(status);
+CREATE INDEX idx_salary_components_type ON salary_components(type);
+CREATE INDEX idx_ssc_structure ON salary_structure_components(salary_structure_id);
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 6. Upgrade salary_structures table with new columns
@@ -125,7 +125,7 @@ ALTER TABLE salary_structures ADD COLUMN ctc DECIMAL(12,2) DEFAULT 0;
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 7. Seed standard salary components
 -- ═══════════════════════════════════════════════════════════════════════════
-INSERT OR IGNORE INTO salary_components (code, name, type, calc_type, is_statutory, is_taxable, affects_pf, display_order) VALUES
+INSERT IGNORE INTO salary_components (code, name, type, calc_type, is_statutory, is_taxable, affects_pf, display_order) VALUES
   ('BASIC', 'Basic Salary', 'earning', 'fixed', 0, 1, 1, 1),
   ('HRA', 'House Rent Allowance', 'earning', 'percentage', 0, 1, 0, 2),
   ('DA', 'Dearness Allowance', 'earning', 'fixed', 0, 1, 1, 3),

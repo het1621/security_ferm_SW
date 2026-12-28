@@ -53,7 +53,8 @@ if (-not (Test-Path $myIniPath)) {
         "basedir=$baseDirFwd",
         "datadir=$dataDirFwd",
         "port=3306",
-        "default-authentication-plugin=mysql_native_password",
+        "bind-address=127.0.0.1",
+        "default-authentication-plugin=caching_sha2_password",
         "character-set-server=utf8mb4",
         "collation-server=utf8mb4_unicode_ci",
         "max_connections=100",
@@ -98,16 +99,6 @@ if ($isAdmin) {
 $env:PATH = "$InstallDir\bin;$env:PATH"
 Start-Sleep -Seconds 3
 
-Write-Host "Creating database security_firm_db..." -ForegroundColor Yellow
-$mysqlExe = "$InstallDir\bin\mysql.exe"
-& $mysqlExe -u root "--connect-timeout=10" -e "CREATE DATABASE IF NOT EXISTS security_firm_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" 2>&1
-Write-Host "Database ready." -ForegroundColor Green
-
-Write-Host ""
-Write-Host "=== MySQL Setup COMPLETE ===" -ForegroundColor Cyan
-Write-Host "Host:     localhost" -ForegroundColor White
-Write-Host "Port:     3306" -ForegroundColor White
-Write-Host "User:     root" -ForegroundColor White
-Write-Host "Password: (none / empty)" -ForegroundColor White
-Write-Host "Database: security_firm_db" -ForegroundColor White
-Write-Host "Binaries: $InstallDir\bin" -ForegroundColor White
+Write-Host "Initializing application database and least-privilege user..." -ForegroundColor Yellow
+Write-Host "Run scripts/create_db.ps1 -AppUser security_app -AppPassword <strong-password> to provision the non-root app user." -ForegroundColor Cyan
+Write-Host "Do NOT use root or an empty password in .env." -ForegroundColor Yellow

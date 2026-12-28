@@ -32,7 +32,7 @@ async function logError(error, req, context = {}) {
 
     await query(
       `INSERT INTO error_logs (error_type, error_message, stack_trace, endpoint, method, user_id, client_ip, additional_data)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         error_type,
         error_message,
