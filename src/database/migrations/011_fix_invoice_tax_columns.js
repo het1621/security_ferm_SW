@@ -4,14 +4,12 @@ const logger = require('../../utils/logger.js');
  * Rewritten for MySQL — uses INFORMATION_SCHEMA instead of SQLite PRAGMA.
  */
 async function up(conn) {
-  const database = process.env.DB_NAME || 'security_firm_db';
-
-  // Helper: check if a column exists in a table
+  // Helper: check if a column exists in the active connection's database (tenant-safe)
   async function columnExists(table, column) {
     const [rows] = await conn.execute(
       `SELECT COUNT(*) as cnt FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
-      [database, table, column]
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+      [table, column]
     );
     return rows[0].cnt > 0;
   }

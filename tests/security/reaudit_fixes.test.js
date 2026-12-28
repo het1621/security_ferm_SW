@@ -57,7 +57,7 @@ describe('Re-audit Follow-up Security & SaaS Fixes', () => {
   test('startupSecurityCheck validates effective MASTER_DB, TENANT_DB, and PROVISIONER_DB credentials in production', () => {
     process.env.NODE_ENV = 'production';
     process.env.MULTI_TENANT = 'true';
-    process.env.JWT_SECRET = 'z'.repeat(48);
+    process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
     process.env.BASE_DOMAIN = 'app.example.in';
     process.env.MASTER_DB_NAME = 'saas_master';
     process.env.DB_NAME = 'unused_default';
@@ -186,5 +186,77 @@ describe('Re-audit Follow-up Security & SaaS Fixes', () => {
     expect(recurring._calculateBillingEnd('2025-02-01', 'monthly')).toBe('2025-02-28');
     expect(recurring._calculateBillingEnd('2025-04-01', 'quarterly')).toBe('2025-06-30');
     expect(recurring._calculateBillingEnd('2025-01-01', 'weekly')).toBe('2025-01-07');
+  });
+
+  test('startupSecurityCheck rejects .env.example JWT placeholder and malformed/repeating encryption keys in production', () => {
+    process.env.NODE_ENV = 'production';
+    process.env.DB_NAME = 'prod_db';
+    process.env.DB_USER = 'security_app';
+    process.env.DB_PASSWORD = 'StrongRealPassword987!';
+    process.env.ALLOWED_ORIGINS = 'https://app.example.in';
+    process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    process.env.BACKUP_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+
+    // Exact .env.example JWT placeholder must fail closed
+    process.env.JWT_SECRET = 'your-secret-key-here-change-in-production';
+    let { runStartupSecurityCheck } = require('../../src/utils/startupSecurityCheck');
+    expect(runStartupSecurityCheck()).toBe(false);
+
+    // Valid JWT but malformed DATA_ENCRYPTION_KEY must fail closed
+    jest.resetModules();
+    process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
+    process.env.DATA_ENCRYPTION_KEY = 'replace-with-64-hex-chars';
+    ({ runStartupSecurityCheck } = require('../../src/utils/startupSecurityCheck'));
+    expect(runStartupSecurityCheck()).toBe(false);
+
+    // Wrong-length encryption key must fail closed
+    jest.resetModules();
+    process.env.DATA_ENCRYPTION_KEY = 'abcd1234';
+    ({ runStartupSecurityCheck } = require('../../src/utils/startupSecurityCheck'));
+    expect(runStartupSecurityCheck()).toBe(false);
+
+    // Repeating low-entropy key must fail closed
+    jest.resetModules();
+    process.env.DATA_ENCRYPTION_KEY = 'aa'.repeat(32);
+    ({ runStartupSecurityCheck } = require('../../src/utils/startupSecurityCheck'));
+    expect(runStartupSecurityCheck()).toBe(false);
+
+    // Valid random 32-byte hex keys + random JWT pass
+    jest.resetModules();
+    process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    process.env.BACKUP_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    ({ runStartupSecurityCheck } = require('../../src/utils/startupSecurityCheck'));
+    expect(runStartupSecurityCheck()).toBe(true);
+  });
+
+  test('tenantResolverMiddleware exempts /api/saas/verify-email/ from pending-tenant 403 block', async () => {
+    process.env.MULTI_TENANT = 'true';
+    process.env.BASE_DOMAIN = 'app.example.in';
+    const { tenantResolverMiddleware } = require('../../src/middleware/tenantResolver');
+    const next = jest.fn();
+    const res = { status: jest.fn(() => res), json: jest.fn() };
+    await tenantResolverMiddleware(
+      { path: '/api/saas/verify-email/abcdef1234567890', hostname: 'pending.app.example.in', headers: {} },
+      res,
+      next
+    );
+    expect(next).toHaveBeenCalled();
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  test('getNextMonthBillingPeriod computes exact UTC upcoming calendar month boundaries', () => {
+    const { getNextMonthBillingPeriod } = require('../../src/utils/scheduledJobs');
+    expect(getNextMonthBillingPeriod(new Date('2026-01-01T00:01:00Z'))).toEqual({
+      invoiceDate: '2026-01-01',
+      dueDate: '2026-01-16',
+      billingStart: '2026-02-01',
+      billingEnd: '2026-02-28',
+    });
+    expect(getNextMonthBillingPeriod(new Date('2024-01-01T00:01:00Z'))).toEqual({
+      invoiceDate: '2024-01-01',
+      dueDate: '2024-01-16',
+      billingStart: '2024-02-01',
+      billingEnd: '2024-02-29',
+    });
   });
 });

@@ -46,19 +46,33 @@ https://app.yourdomain.in/api/billing/webhook
 
 Enable events: `subscription.activated`, `subscription.charged`, `subscription.authenticated`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `subscription.completed`.
 
-## 6. First Boot & Migrations
+## 6. First Boot, Migrations & Existing PII Backfill
 
 ```bash
 # 1. Start stack
 docker compose up -d --build
 
-# 2. Run pending migrations across all active tenant DBs on future releases
+# 2. Run pending schema migrations across all active tenant DBs (uses PROVISIONER_DB_*)
 docker compose exec api npm run migrate:tenants
 ```
+
+### Existing Employee PII Encryption Backfill
+
+Schema migration `024_dpdp_and_field_encryption.sql` widens the columns and adds blind-index columns, but does **not** automatically rewrite legacy plaintext rows. For every existing tenant database that may hold pre-encryption Aadhaar, PAN, or bank account numbers:
+
+```bash
+# 1. Preview how many records need encryption (no writes)
+docker compose exec api node src/database/encryptExistingPii.js --company-id=1 --dry-run
+
+# 2. After taking and verifying a backup of the tenant DB, run the resumable backfill
+docker compose exec api node src/database/encryptExistingPii.js --company-id=1 --backup-confirmed
+```
+
+Confirm the JSON summary reports `"status": "completed"` and `"plaintextRemaining": 0` for every tenant before opening traffic. Omit `--company-id` in single-tenant deployments.
 
 ## 7. External Owner Actions Before Go-Live
 
 - Obtain **Chartered Accountant sign-off** on FY tax/PF/ESI/PT/gratuity configs (`statutoryConfig.js`).
 - Complete **Razorpay KYC** and create live subscription plans matching `planConfig.js`.
 - Complete **legal review** of DPDP privacy notice, Terms of Service, and data retention schedule.
-- Test backup restoration against a throwaway DB (automated drill added in Phase 6).
+- Test backup restoration against a throwaway DB (`npm run backup:drill -- --company-id=1`).

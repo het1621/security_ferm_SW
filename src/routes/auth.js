@@ -6,7 +6,7 @@ const jwt = require('jsonwebtoken');
 const { query } = require('../database/connection');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { issueCsrfCookie } = require('../middleware/csrf');
-const { requirePlanLimit } = require('../middleware/entitlements');
+const { requirePlanLimit, withPlanQuotaLock } = require('../middleware/entitlements');
 const crypto = require('crypto');
 const { sendEmail } = require('../utils/email');
 const rateLimit = require('express-rate-limit');
@@ -608,20 +608,30 @@ router.post('/users', authMiddleware, requireRole('admin'), requirePlanLimit('us
 
     const hash = await bcrypt.hash(password, 12);
     const permsJson = JSON.stringify(permissions || []);
-    const result = await query(
-      'INSERT INTO users (email, password_hash, full_name, role, phone, created_by, permissions) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [email.toLowerCase(), hash, full_name, role, phone, req.user.userId, permsJson]
-    );
+    const createdUser = await withPlanQuotaLock(req.user.companyId, 'users', 1, async (tx) => {
+      const result = await tx.query(
+        'INSERT INTO users (email, password_hash, full_name, role, phone, created_by, permissions) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [email.toLowerCase(), hash, full_name, role, phone, req.user.userId, permsJson]
+      );
+      const created = await tx.query(
+        'SELECT id, email, full_name, role, permissions FROM users WHERE id = ?',
+        [result.insertId]
+      );
+      return created.rows[0];
+    });
     if (req.user.companyId) {
       await syncUserDirectoryEntry(email.toLowerCase(), req.user.companyId, true);
     }
-    const created = await query(
-      'SELECT id, email, full_name, role, permissions FROM users WHERE id = ?',
-      [result.insertId]
-    );
 
-    res.status(201).json({ success: true, data: created.rows[0], message: 'User created successfully' });
+    res.status(201).json({ success: true, data: createdUser, message: 'User created successfully' });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        errorCode: error.errorCode || 'PLAN_LIMIT_ERROR',
+        message: error.message,
+      });
+    }
     logError(error, typeof req !== 'undefined' ? req : {}, { feature: 'auth' });
     if (error.code === 'ER_DUP_ENTRY' || error.errno === 1062 || error.sqlState === '23000' || error.code === '23505' || error.code === 'SQLITE_CONSTRAINT_UNIQUE' || (error.message && (error.message.includes('Duplicate') || error.message.includes('UNIQUE')))) {
       return res.status(400).json({ success: false, message: 'Email already exists' });

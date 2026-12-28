@@ -155,9 +155,10 @@ describe('Phase 4 Multi-Tenancy Isolation', () => {
   });
 
   test('startupSecurityCheck enforces BASE_DOMAIN and MASTER_DB_NAME in production multi-tenant mode', () => {
+    const crypto = require('crypto');
     process.env.NODE_ENV = 'production';
     process.env.MULTI_TENANT = 'true';
-    process.env.JWT_SECRET = 'a'.repeat(48);
+    process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
     process.env.DB_USER = 'security_app';
     process.env.DB_PASSWORD = 'StrongPassword123!';
     process.env.DB_NAME = 'security_firm_db';
@@ -170,8 +171,8 @@ describe('Phase 4 Multi-Tenancy Isolation', () => {
 
     process.env.BASE_DOMAIN = 'example.com';
     process.env.MASTER_DB_NAME = 'saas_master';
-    process.env.DATA_ENCRYPTION_KEY = 'a'.repeat(64);
-    process.env.BACKUP_ENCRYPTION_KEY = 'b'.repeat(64);
+    process.env.DATA_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    process.env.BACKUP_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
     expect(runStartupSecurityCheck()).toBe(true);
   });
 });

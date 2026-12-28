@@ -3,8 +3,7 @@ const express = require('express');
 const router = express.Router();
 const { query, withTransaction } = require('../database/connection');
 const { authMiddleware, requirePermission } = require('../middleware/auth');
-const { requirePlanLimit } = require('../middleware/entitlements');
-const { getTenantEntitlements } = require('../services/saas/billingService');
+const { requirePlanLimit, withPlanQuotaLock } = require('../middleware/entitlements');
 const { getCurrentCompanyId } = require('../tenancy/tenantContext');
 const {
   encryptField,
@@ -240,29 +239,13 @@ router.post('/import', requirePlanLimit('employees'), importUpload.single('file'
       });
     }
 
-    if (isMultiTenantEnabled()) {
-      const companyId = req.user?.companyId || getCurrentCompanyId();
-      const entitlements = await getTenantEntitlements(companyId);
-      if (entitlements) {
-        const cntRes = await query('SELECT COUNT(*) AS cnt FROM employees WHERE is_active = 1');
-        const current = Number(cntRes.rows[0]?.cnt || 0);
-        const remaining = Math.max(0, entitlements.max_employees - current);
-        if (rowsToProcess.length > remaining) {
-          return res.status(402).json({
-            success: false,
-            errorCode: 'PLAN_LIMIT_REACHED',
-            message: `Import of ${rowsToProcess.length} employees exceeds remaining quota (${remaining} left of ${entitlements.max_employees} on ${entitlements.plan_name}).`,
-          });
-        }
-      }
-    }
-
     let importedCount = 0;
     const date_of_joining = new Date().toISOString().split('T')[0];
+    const companyId = req.user?.companyId || getCurrentCompanyId();
 
-    for (let i = 0; i < rowsToProcess.length; i += BATCH_SIZE) {
-      const batch = rowsToProcess.slice(i, i + BATCH_SIZE);
-      await withTransaction(async (tx) => {
+    await withPlanQuotaLock(companyId, 'employees', rowsToProcess.length, async (tx) => {
+      for (let i = 0; i < rowsToProcess.length; i += BATCH_SIZE) {
+        const batch = rowsToProcess.slice(i, i + BATCH_SIZE);
         for (const data of batch) {
           try {
             const pii = prepareEmployeePiiWrite({
@@ -299,8 +282,8 @@ router.post('/import', requirePlanLimit('employees'), importUpload.single('file'
             errors.push({ row: data.rowNumber, reason: rowErr.message });
           }
         }
-      });
-    }
+      }
+    });
 
     await logAudit(req, 'employees', null, 'create', `Bulk imported ${importedCount} employees`);
 
@@ -310,6 +293,13 @@ router.post('/import', requirePlanLimit('employees'), importUpload.single('file'
       data: { imported: importedCount, skipped: skippedCount, errors: errors.slice(0, 50) }
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        errorCode: error.errorCode || 'PLAN_LIMIT_ERROR',
+        message: error.message,
+      });
+    }
     logger.error('Import error:', error);
     res.status(500).json({ success: false, message: 'Failed to process the import file' });
   } finally {
@@ -330,44 +320,62 @@ router.post('/', validate(schemas.createEmployee), requirePlanLimit('employees')
       return res.status(400).json({ success: false, message: 'Name, phone, and joining date are required' });
     }
 
-    let employee_id;
-    let collision = true;
-    let attempts = 0;
-    while(collision && attempts < 3) {
-      const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
-      employee_id = `EMP-${randomHex}`;
-      const check = await query('SELECT id FROM employees WHERE employee_id = ?', [employee_id]);
-      if (check.rows.length === 0) collision = false;
-      attempts++;
-    }
-    if (collision) return res.status(500).json({ success: false, message: 'Failed to generate unique employee ID' });
-
     const pii = prepareEmployeePiiWrite({ aadhar_number, pan_number, bank_account_number });
+    const companyId = req.user?.companyId || getCurrentCompanyId();
 
-    const result = await query(
-      `INSERT INTO employees (employee_id, full_name, phone, email, date_of_birth, address, city,
-        aadhar_number, pan_number, bank_account_number, aadhar_hash, pan_hash, bank_account_hash,
-        bank_ifsc_code, bank_name, bank_account_holder_name,
-        date_of_joining, designation, salary_structure_id, assigned_client_id,
-        emergency_contact_name, emergency_contact_phone, notes)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [employee_id, full_name, phone, email, date_of_birth || null, address, city,
-        pii.aadhar_number, pii.pan_number, pii.bank_account_number,
-        pii.aadhar_hash, pii.pan_hash, pii.bank_account_hash,
-        bank_ifsc_code, bank_name, bank_account_holder_name,
-        date_of_joining, designation, salary_structure_id || null, assigned_client_id || null,
-        emergency_contact_name, emergency_contact_phone, notes]
+    const { createdRow, employeeId: employee_id, insertId } = await withPlanQuotaLock(
+      companyId,
+      'employees',
+      1,
+      async (tx) => {
+        let generatedId;
+        let collision = true;
+        let attempts = 0;
+        while (collision && attempts < 3) {
+          const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
+          generatedId = `EMP-${randomHex}`;
+          const check = await tx.query('SELECT id FROM employees WHERE employee_id = ?', [generatedId]);
+          if (check.rows.length === 0) collision = false;
+          attempts++;
+        }
+        if (collision) {
+          throw Object.assign(new Error('Failed to generate unique employee ID'), { statusCode: 500 });
+        }
+
+        const result = await tx.query(
+          `INSERT INTO employees (employee_id, full_name, phone, email, date_of_birth, address, city,
+            aadhar_number, pan_number, bank_account_number, aadhar_hash, pan_hash, bank_account_hash,
+            bank_ifsc_code, bank_name, bank_account_holder_name,
+            date_of_joining, designation, salary_structure_id, assigned_client_id,
+            emergency_contact_name, emergency_contact_phone, notes)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [generatedId, full_name, phone, email, date_of_birth || null, address, city,
+            pii.aadhar_number, pii.pan_number, pii.bank_account_number,
+            pii.aadhar_hash, pii.pan_hash, pii.bank_account_hash,
+            bank_ifsc_code, bank_name, bank_account_holder_name,
+            date_of_joining, designation, salary_structure_id || null, assigned_client_id || null,
+            emergency_contact_name, emergency_contact_phone, notes]
+        );
+        const created = await tx.query('SELECT * FROM employees WHERE id = ?', [result.insertId]);
+        return { createdRow: created.rows[0], employeeId: generatedId, insertId: result.insertId };
+      }
     );
-    const created = await query('SELECT * FROM employees WHERE id = ?', [result.insertId]);
 
-    await logAudit(req, 'employees', result.insertId, 'create', `Created employee: ${full_name} (${employee_id})`);
+    await logAudit(req, 'employees', insertId, 'create', `Created employee: ${full_name} (${employee_id})`);
 
     res.status(201).json({
       success: true,
-      data: sanitizeEmployeePii(created.rows[0], { reveal: false }),
+      data: sanitizeEmployeePii(createdRow, { reveal: false }),
       message: 'Employee created successfully',
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        errorCode: error.errorCode || 'PLAN_LIMIT_ERROR',
+        message: error.message,
+      });
+    }
     logError(error, req, { feature: 'employees' });
     logger.error('Create employee error:', error);
     res.status(500).json({ success: false, message: 'Failed to create employee' });
